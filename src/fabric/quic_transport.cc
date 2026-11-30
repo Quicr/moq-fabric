@@ -50,9 +50,9 @@ namespace moq::fabric {
                 tp.initial_max_stream_data_bidi_remote = 1u << 20;
                 tp.initial_max_data = 16u << 20;
             }
-            if (tp.initial_max_stream_id_unidir < 512) {
-                tp.initial_max_stream_id_bidir = 2048;
-                tp.initial_max_stream_id_unidir = 4096;
+            if (tp.initial_max_streams_uni < 512) {
+                tp.initial_max_streams_bidi = 2048;
+                tp.initial_max_streams_uni = 4096;
             }
             picoquic_set_default_tp(quic, &tp);
         }
