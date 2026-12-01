@@ -406,6 +406,14 @@ namespace moq::fabric {
         connection_->Invoke(std::move(fn));
     }
 
+    void PeerSession::Defer(std::function<void()> fn) const
+    {
+        if (!IsUsable()) {
+            return;
+        }
+        connection_->Post(std::move(fn));
+    }
+
     void PeerSession::CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag)
     {
         if (!IsUsable() || stream == nullptr) {

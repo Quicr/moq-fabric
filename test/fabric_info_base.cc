@@ -137,6 +137,67 @@ TEST_CASE("Prefix match announces")
     CHECK_EQ(result.size(), 1);
 }
 
+TEST_CASE("Announce withdraw is per session")
+{
+    using namespace moq::fabric;
+
+    const auto full = FullName{ NameSpace{ "live"s }, { 't' } };
+    const auto hash = TrackHash(full);
+
+    AnnounceInfo track;
+    track.track.fullname_hash = hash.track_fullname_hash;
+    track.track.name_space = full.name_space;
+    track.track.name = full.name;
+    track.track.source_node_id = 7;
+    track.details.flags = 0;
+
+    AnnounceInfo name_space = track;
+    name_space.details.flags = 1;
+
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK_FALSE(base.AddAnnounce(track, 2));
+    CHECK_FALSE(base.RemoveAnnounce(track, 1));
+    CHECK_EQ(base.GetAnnounceIds(full.name_space, full.name, true).size(), 1);
+    CHECK_FALSE(base.prefix_lookup_announces_.empty());
+
+    CHECK_FALSE(base.RemoveAnnounce(track, 9));
+    CHECK(base.RemoveAnnounce(track, 2));
+    CHECK(base.announces_.empty());
+    CHECK(base.prefix_lookup_announces_.empty());
+
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK_FALSE(base.AddAnnounce(track, 2));
+    base.DetachAnnounceSession(1);
+    CHECK_FALSE(base.announces_.empty());
+    CHECK_FALSE(base.RemoveAnnounce(track, 9));
+    base.DetachAnnounceSession(2);
+    CHECK_FALSE(base.announces_.empty());
+    CHECK(base.RemoveAnnounce(track, 3));
+    CHECK(base.announces_.empty());
+
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK_FALSE(base.AddAnnounce(track, 2));
+    base.DetachAnnounceSession(1);
+    CHECK(base.RemoveAnnounce(track, 2));
+    CHECK(base.announces_.empty());
+
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK(base.AddAnnounce(name_space, 2));
+    CHECK_FALSE(base.RemoveAnnounce(track, 2));
+    CHECK(base.RemoveAnnounce(name_space, 2));
+    CHECK_FALSE(base.announces_.empty());
+    CHECK(base.RemoveAnnounce(track, 1));
+    CHECK(base.announces_.empty());
+
+    CHECK(base.AddAnnounce(track));
+    CHECK_FALSE(base.RemoveAnnounce(track, 1));
+    CHECK_FALSE(base.announces_.empty());
+    CHECK(base.RemoveAnnounce(track));
+    CHECK(base.announces_.empty());
+    CHECK(base.prefix_lookup_announces_.empty());
+}
+
 namespace {
     moq::fabric::SubscribeInfo Subscribe(std::uint64_t hash, moq::fabric::NodeIdValueType source, std::uint16_t seq)
     {

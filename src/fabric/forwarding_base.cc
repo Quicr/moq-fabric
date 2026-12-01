@@ -49,6 +49,11 @@ namespace moq::fabric {
             const auto distance = static_cast<std::uint16_t>(received - stored);
             return distance >= 1 && distance <= 32767;
         }
+
+        uint8_t AnnounceKind(const AnnounceInfo& announce_info)
+        {
+            return (announce_info.details.flags & 1) != 0 ? static_cast<uint8_t>(0x1) : static_cast<uint8_t>(0x2);
+        }
     } // namespace
 
     ForwardingBase::NodeAddResult ForwardingBase::AddNode(std::shared_ptr<PeerSession> peer_session,
@@ -485,15 +490,74 @@ namespace moq::fabric {
         return hashes;
     }
 
+    void ForwardingBase::IndexAnnouncePrefix(const AnnounceInfo& announce_info)
+    {
+        for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
+            auto it = prefix_lookup_announces_.find(prefix_hash);
+            if (it == prefix_lookup_announces_.end()) {
+                prefix_lookup_announces_.emplace(prefix_hash, std::set{ announce_info.track.fullname_hash });
+            } else if (auto s_it = it->second.find(announce_info.track.fullname_hash); s_it == it->second.end()) {
+                it->second.emplace(announce_info.track.fullname_hash);
+            }
+        }
+    }
+
+    void ForwardingBase::UnindexAnnouncePrefix(const AnnounceInfo& announce_info)
+    {
+        std::vector<uint64_t> remove_prefix_hashes;
+
+        for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
+            const auto prefix_lookup_it = prefix_lookup_announces_.find(prefix_hash);
+            if (prefix_lookup_it == prefix_lookup_announces_.end()) {
+                continue;
+            }
+
+            if (auto s_it = prefix_lookup_it->second.find(announce_info.track.fullname_hash);
+                s_it != prefix_lookup_it->second.end()) {
+                prefix_lookup_it->second.erase(s_it);
+                if (prefix_lookup_it->second.empty()) {
+                    remove_prefix_hashes.push_back(prefix_hash);
+                }
+            }
+        }
+
+        for (const auto prefix_hash : remove_prefix_hashes) {
+            prefix_lookup_announces_.erase(prefix_hash);
+        }
+    }
+
     bool ForwardingBase::AddAnnounce(const AnnounceInfo& announce_info)
+    {
+        return StoreAnnounce(announce_info, std::nullopt);
+    }
+
+    bool ForwardingBase::AddAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id)
+    {
+        return StoreAnnounce(announce_info, session_id);
+    }
+
+    bool ForwardingBase::StoreAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id)
     {
         std::lock_guard _(mutex_);
 
         // Bit 0 of flags is the namespace. An empty track name has the same hash as that namespace.
-        const uint8_t kind = (announce_info.details.flags & 1) != 0 ? 0x1 : 0x2;
-        auto& by_source = announces_[announce_info.track.fullname_hash];
-        auto existing = by_source.find(announce_info.track.source_node_id);
-        if (existing != by_source.end()) {
+        const uint8_t kind = AnnounceKind(announce_info);
+        const auto hash = announce_info.track.fullname_hash;
+        const auto source_id = announce_info.track.source_node_id;
+        auto& by_source = announces_[hash];
+        auto existing = by_source.find(source_id);
+        const bool have = existing != by_source.end();
+
+        AnnounceCarriers* learned = nullptr;
+        if (auto hash_it = announce_carriers_.find(hash); hash_it != announce_carriers_.end()) {
+            if (auto source_it = hash_it->second.find(source_id); source_it != hash_it->second.end()) {
+                learned = &source_it->second;
+            }
+        }
+
+        // A publish that originated here has no carrier record. Attaching a peer to it would
+        // let that peer withdraw the local announce.
+        if (session_id && have && learned == nullptr) {
             if ((existing->second.details.kinds & kind) != 0) {
                 return false;
             }
@@ -501,81 +565,182 @@ namespace moq::fabric {
             return true;
         }
 
-        auto [stored, is_new] = by_source.emplace(announce_info.track.source_node_id, announce_info);
+        if (session_id) {
+            auto& box = announce_carriers_[hash][source_id];
+            auto& held = box.sessions[*session_id];
+            held = static_cast<uint8_t>(held | kind);
+            box.detached = static_cast<uint8_t>(box.detached & static_cast<uint8_t>(~kind));
+        }
+
+        if (have) {
+            if ((existing->second.details.kinds & kind) != 0) {
+                return false;
+            }
+            existing->second.details.kinds |= kind;
+            return true;
+        }
+
+        auto [stored, is_new] = by_source.emplace(source_id, announce_info);
         stored->second.details.kinds = kind;
         if (!is_new) {
             return false;
         }
 
-        for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
-            auto it = prefix_lookup_announces_.find(prefix_hash);
-            if (it == prefix_lookup_announces_.end()) {
-                prefix_lookup_announces_.emplace(prefix_hash, std::set{ announce_info.track.fullname_hash });
-            } else {
-                auto& hash_set = it->second;
-                if (auto s_it = hash_set.find(announce_info.track.fullname_hash); s_it == hash_set.end()) {
-                    hash_set.emplace(announce_info.track.fullname_hash);
-                }
-            }
-        }
-        // TODO: If not new, update metrics in existing entry
-
+        IndexAnnouncePrefix(announce_info);
         return true;
     }
 
     bool ForwardingBase::RemoveAnnounce(const AnnounceInfo& announce_info)
     {
-        bool removed{ false };
+        return ClearAnnounce(announce_info, std::nullopt);
+    }
+
+    bool ForwardingBase::RemoveAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id)
+    {
+        return ClearAnnounce(announce_info, session_id);
+    }
+
+    bool ForwardingBase::ClearAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id)
+    {
         std::lock_guard _(mutex_);
 
-        auto anno_it = announces_.find(announce_info.track.fullname_hash);
-        if (anno_it != announces_.end()) {
-            const uint8_t kind = (announce_info.details.flags & 1) != 0 ? 0x1 : 0x2;
-            auto source = anno_it->second.find(announce_info.track.source_node_id);
-            if (source == anno_it->second.end() || (source->second.details.kinds & kind) == 0) {
-                return false;
-            }
-            source->second.details.kinds &= static_cast<uint8_t>(~kind);
-            if (source->second.details.kinds != 0) {
-                // The other kind still uses this hash. Keep the prefix index.
-                return true;
-            }
+        const uint8_t kind = AnnounceKind(announce_info);
+        const auto hash = announce_info.track.fullname_hash;
+        const auto source_id = announce_info.track.source_node_id;
+        auto anno_it = announces_.find(hash);
+        if (anno_it == announces_.end()) {
+            return false;
+        }
 
-            std::vector<uint64_t> remove_prefix_hashes;
+        auto source = anno_it->second.find(source_id);
+        if (source == anno_it->second.end() || (source->second.details.kinds & kind) == 0) {
+            return false;
+        }
 
-            for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
-                const auto prefix_lookup_it = prefix_lookup_announces_.find(prefix_hash);
-                if (prefix_lookup_it == prefix_lookup_announces_.end()) {
-                    continue;
-                }
-
-                // remove announce full hash name from each prefix tuple set
-                if (auto s_it = prefix_lookup_it->second.find(announce_info.track.fullname_hash);
-                    s_it != prefix_lookup_it->second.end()) {
-                    prefix_lookup_it->second.erase(s_it);
-                    removed = true;
-
-                    if (prefix_lookup_it->second.empty()) {
-                        remove_prefix_hashes.push_back(prefix_hash);
-                    }
-                }
-            }
-
-            // clean up the prefix lookup announces map
-            for (const auto prefix_hash : remove_prefix_hashes) {
-                prefix_lookup_announces_.erase(prefix_hash);
-            }
-
-            if (anno_it->second.erase(announce_info.track.source_node_id) > 0) {
-                removed = true;
-            }
-
-            if (anno_it->second.empty()) {
-                announces_.erase(anno_it);
+        auto hash_carriers = announce_carriers_.find(hash);
+        AnnounceCarriers* box = nullptr;
+        if (hash_carriers != announce_carriers_.end()) {
+            if (auto source_carriers = hash_carriers->second.find(source_id);
+                source_carriers != hash_carriers->second.end()) {
+                box = &source_carriers->second;
             }
         }
 
-        return removed;
+        if (session_id) {
+            // Not learned from a peer. A local publish stays until this node withdraws it.
+            if (box == nullptr) {
+                return false;
+            }
+
+            bool held = false;
+            if (auto session = box->sessions.find(*session_id); session != box->sessions.end() &&
+                                                                 (session->second & kind) != 0) {
+                held = true;
+                session->second = static_cast<uint8_t>(session->second & static_cast<uint8_t>(~kind));
+                if (session->second == 0) {
+                    box->sessions.erase(session);
+                }
+            }
+
+            uint8_t still = 0;
+            for (const auto& [_, bits] : box->sessions) {
+                still = static_cast<uint8_t>(still | bits);
+            }
+            if ((still & kind) != 0) {
+                return false;
+            }
+            // Nobody left is advertising it. A session that dropped earlier leaves the kind
+            // detached so this withdraw can finish it. A session that never carried it cannot.
+            if (!held && (box->detached & kind) == 0) {
+                return false;
+            }
+            box->detached = static_cast<uint8_t>(box->detached & static_cast<uint8_t>(~kind));
+        } else if (box != nullptr) {
+            for (auto session = box->sessions.begin(); session != box->sessions.end();) {
+                session->second = static_cast<uint8_t>(session->second & static_cast<uint8_t>(~kind));
+                if (session->second == 0) {
+                    session = box->sessions.erase(session);
+                } else {
+                    ++session;
+                }
+            }
+            box->detached = static_cast<uint8_t>(box->detached & static_cast<uint8_t>(~kind));
+        }
+
+        source->second.details.kinds = static_cast<uint8_t>(source->second.details.kinds & static_cast<uint8_t>(~kind));
+        if (source->second.details.kinds != 0) {
+            // The other kind still uses this hash. Keep the prefix index.
+            return true;
+        }
+
+        UnindexAnnouncePrefix(announce_info);
+        anno_it->second.erase(source);
+        if (anno_it->second.empty()) {
+            announces_.erase(anno_it);
+        }
+        if (hash_carriers != announce_carriers_.end()) {
+            hash_carriers->second.erase(source_id);
+            if (hash_carriers->second.empty()) {
+                announce_carriers_.erase(hash_carriers);
+            }
+        }
+        return true;
+    }
+
+    void ForwardingBase::DetachAnnounceSession(PeerSessionId session_id)
+    {
+        // Session id 0 is a connection that has already been dropped. It is not a carrier.
+        if (session_id == 0) {
+            return;
+        }
+
+        std::lock_guard _(mutex_);
+        for (auto& [_, by_source] : announce_carriers_) {
+            for (auto& [_, box] : by_source) {
+                auto session = box.sessions.find(session_id);
+                if (session == box.sessions.end()) {
+                    continue;
+                }
+
+                const uint8_t had = session->second;
+                box.sessions.erase(session);
+                uint8_t still = 0;
+                for (const auto& [_, bits] : box.sessions) {
+                    still = static_cast<uint8_t>(still | bits);
+                }
+                const uint8_t lost = static_cast<uint8_t>(had & static_cast<uint8_t>(~still));
+                box.detached = static_cast<uint8_t>(box.detached | lost);
+            }
+        }
+    }
+
+    void ForwardingBase::DropLearnedAnnounces(NodeIdValueType self)
+    {
+        std::lock_guard _(mutex_);
+        for (auto it = announces_.begin(); it != announces_.end();) {
+            auto& by_source = it->second;
+            for (auto source = by_source.begin(); source != by_source.end();) {
+                if (source->first == self) {
+                    ++source;
+                    continue;
+                }
+
+                UnindexAnnouncePrefix(source->second);
+                if (auto carriers = announce_carriers_.find(it->first); carriers != announce_carriers_.end()) {
+                    carriers->second.erase(source->first);
+                    if (carriers->second.empty()) {
+                        announce_carriers_.erase(carriers);
+                    }
+                }
+                source = by_source.erase(source);
+            }
+
+            if (by_source.empty()) {
+                it = announces_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     std::set<NodeIdValueType> ForwardingBase::GetAnnounceIds(NameSpace name_space,

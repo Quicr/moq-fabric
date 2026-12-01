@@ -398,6 +398,7 @@ namespace moq::fabric {
             }
 
             if (!remote_subscribers) {
+                held_publish_.erase(track_hash);
                 for (auto fib_it = info_base_->client_fib_.lower_bound({ track_hash, 0 });
                      fib_it != info_base_->client_fib_.end();) {
                     if (fib_it->first.first != track_hash) {
@@ -422,7 +423,10 @@ namespace moq::fabric {
         // ignore
     }
 
-    void Engine::AnnounceInfoReceived(PeerSessionId peer_session_id, const AnnounceInfo& announce_info, bool withdraw)
+    void Engine::AnnounceInfoReceived(PeerSessionId peer_session_id,
+                                      const AnnounceInfo& announce_info,
+                                      bool withdraw,
+                                      bool source_gone)
     try {
         auto th = TrackHash(announce_info.track.name_space, announce_info.track.name);
         SPDLOG_LOGGER_INFO(LOGGER,
@@ -437,9 +441,24 @@ namespace moq::fabric {
                            static_cast<int>(announce_info.details.flags),
                            static_cast<int>(announce_info.details.encoding));
 
-        auto peer_session = GetPeerSession(peer_session_id);
-        if (not withdraw && !info_base_->AddAnnounce(announce_info)) {
-            // A publisher has one encoding. The first announce keeps it.
+        // This node published the announce. A peer echoing it, or withdrawing it, must not
+        // erase that publish or flood the withdraw back out.
+        if (announce_info.track.source_node_id == node_info_.id) {
+            SPDLOG_LOGGER_DEBUG(LOGGER,
+                                "Ignoring echoed announce fullname: {} withdraw: {}",
+                                announce_info.track.fullname_hash,
+                                withdraw);
+            return;
+        }
+
+        // A message from a session that is already gone is dropped. GetPeerSession throws.
+        (void)GetPeerSession(peer_session_id);
+        const bool updated = !withdraw ? info_base_->AddAnnounce(announce_info, peer_session_id)
+                                       : (source_gone ? info_base_->RemoveAnnounce(announce_info)
+                                                      : info_base_->RemoveAnnounce(announce_info, peer_session_id));
+        if (!updated && !withdraw) {
+            // A publisher has one encoding. The first announce keeps it. The session is
+            // recorded either way, so a later withdraw from this path is not the last copy.
             std::lock_guard lock(info_base_->mutex_);
             const auto stored = info_base_->announces_.find(announce_info.track.fullname_hash);
             if (stored != info_base_->announces_.end()) {
@@ -457,8 +476,8 @@ namespace moq::fabric {
             return;
         }
 
-        if (withdraw && !info_base_->RemoveAnnounce(announce_info)) {
-            // Don't send to other peers if we don't have state (loop)
+        if (withdraw && !updated) {
+            // Another session still carries it, or this session had no copy. Don't flood.
             return;
         }
 
@@ -474,7 +493,8 @@ namespace moq::fabric {
 
         // A session drop withdraws announces whose source node is already gone. The client
         // manager keeps that publish: the same node advertises it again when the peer returns.
-        // An explicit withdraw arrives while the source is still reachable, and that one is delivered.
+        // An explicit withdraw is delivered only once no other session still carries it.
+        // One path losing the origin must not unpublish a track another session still advertises.
         bool source_reachable = announce_info.track.source_node_id == node_info_.id;
         if (!source_reachable) {
             std::lock_guard lock(info_base_->mutex_);
@@ -574,16 +594,6 @@ namespace moq::fabric {
                     PropagateNodeInfo(node, true);
                 }
 
-                for (const auto node_id : was_best) {
-                    if (node_id == node_info_.id || node_id == 0) {
-                        continue;
-                    }
-                    if (std::find(gone.begin(), gone.end(), node_id) != gone.end()) {
-                        continue;
-                    }
-                    MoveSubscriberToBest(node_id);
-                }
-
                 if (!gone.empty()) {
                     std::vector<AnnounceInfo> drop_announces;
                     {
@@ -596,9 +606,31 @@ namespace moq::fabric {
                             }
                         }
                     }
+                    // The source node is gone, so every session's copy is withdrawn. A withdraw
+                    // from one live session does not do this while another session still has it.
                     for (auto& info : drop_announces) {
-                        AnnounceInfoReceived(peer_session_id, info, true);
+                        for (const auto& message : AnnounceMessages(info)) {
+                            AnnounceInfoReceived(peer_session_id, message, true, true);
+                        }
                     }
+                }
+
+                // This session is no longer a carrier. A kind another session still advertises
+                // stays. A kind nobody else carries stays stored until an explicit withdraw.
+                if (peer_session_id != 0) {
+                    info_base_->DetachAnnounceSession(peer_session_id);
+                }
+
+                // Refresh after the withdraws. A subscribe sent first is dropped when the next
+                // hop applies the withdraw, and the subgroup then has no egress.
+                for (const auto node_id : was_best) {
+                    if (node_id == node_info_.id || node_id == 0) {
+                        continue;
+                    }
+                    if (std::find(gone.begin(), gone.end(), node_id) != gone.end()) {
+                        continue;
+                    }
+                    MoveSubscriberToBest(node_id);
                 }
 
                 // Remove all announces if no active peering sessions exists
@@ -623,22 +655,7 @@ namespace moq::fabric {
                     // Announcements learned from peers are already withdrawn with those nodes.
                     // This node's own announcements stay, so the next session advertises them
                     // and the client manager starts the publish again.
-                    std::lock_guard lock(info_base_->mutex_);
-                    for (auto it = info_base_->announces_.begin(); it != info_base_->announces_.end();) {
-                        auto& by_source = it->second;
-                        for (auto source = by_source.begin(); source != by_source.end();) {
-                            if (source->first == node_info_.id) {
-                                ++source;
-                            } else {
-                                source = by_source.erase(source);
-                            }
-                        }
-                        if (by_source.empty()) {
-                            it = info_base_->announces_.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
+                    info_base_->DropLearnedAnnounces(node_info_.id);
                 }
 
                 break;
@@ -652,7 +669,8 @@ namespace moq::fabric {
                                  DataHeader data_header,
                                  std::shared_ptr<const std::vector<uint8_t>> data,
                                  uint64_t data_offset,
-                                 SendFlags eflags)
+                                 SendFlags eflags,
+                                 int open_attempts)
     {
         // Opening a QUIC stream waits on that connection's packet thread. The forwarding lock cannot
         // be held across that wait: the other thread takes the same lock from its own callback.
@@ -804,6 +822,7 @@ namespace moq::fabric {
                                           data_offset,
                                           is_new_stream,
                                           stream_id,
+                                          open_attempts,
                                           step = std::move(step)]() mutable {
                 if (step.open_stream) {
                     auto opened = step.session->CreateStream(data_header.priority);
@@ -843,10 +862,35 @@ namespace moq::fabric {
                     if (step.stream == nullptr) {
                         // The connection went away while this open was waiting on its thread.
                         // Keep the original object so the next subscribe refresh sends it.
+                        // A live egress retries on a later turn; this callback is already on the
+                        // packet thread, so posting (not invoking) avoids running the retry inline.
                         try {
                             if (auto ingress = GetPeerSession(peer_session_id)) {
                                 ingress->StashPending(PeerSession::PendingData{
-                                  is_new_stream, stream_id, data_header, std::move(data), data_offset, eflags });
+                                  is_new_stream, stream_id, data_header, data, data_offset, eflags });
+                                if (open_attempts < 2) {
+                                    const auto sns_id = data_header.sns_id;
+                                    const auto next = open_attempts + 1;
+                                    step.session->Defer([this, peer_session_id, sns_id, next] {
+                                        std::shared_ptr<PeerSession> ingress_again;
+                                        try {
+                                            ingress_again = GetPeerSession(peer_session_id);
+                                        } catch (const std::invalid_argument&) {
+                                            return;
+                                        }
+                                        auto pending = ingress_again->TakePending(sns_id);
+                                        for (auto& item : pending) {
+                                            ForwardPeerData(peer_session_id,
+                                                            item.is_new_stream,
+                                                            item.stream_id,
+                                                            item.header,
+                                                            item.data,
+                                                            item.data_offset,
+                                                            item.flags,
+                                                            next);
+                                        }
+                                    });
+                                }
                             }
                         } catch (const std::invalid_argument&) {
                         }
@@ -927,7 +971,8 @@ namespace moq::fabric {
                           DataType type,
                           uint64_t group_id,
                           uint64_t subgroup_id,
-                          std::shared_ptr<const std::vector<uint8_t>> data)
+                          std::shared_ptr<const std::vector<uint8_t>> data,
+                          int open_attempts)
     {
         // Same rule as ForwardPeerData: CreateStream waits on the peer connection's packet thread.
         struct Outgoing
@@ -974,6 +1019,10 @@ namespace moq::fabric {
                     break;
             }
 
+            bool queued{ false };
+            bool saw_blocked{ false };
+            const bool fresh = type == DataType::kDatagram || type == DataType::kNewStream;
+
             for (auto it = info_base_->client_fib_.lower_bound({ track_full_name_hash, 0 });
                  it != info_base_->client_fib_.end();
                  ++it) {
@@ -984,10 +1033,14 @@ namespace moq::fabric {
 
                 const auto peer_sess = fib_entry.peer_session.lock();
                 if (!peer_sess) {
+                    saw_blocked = true;
                     continue;
                 }
 
-                if (fib_entry.drain && (type == DataType::kDatagram || type == DataType::kNewStream)) {
+                if (fib_entry.drain && fresh) {
+                    // The old subgroup may still be finishing here. A new one has to wait until
+                    // this egress is current again; dropping it loses the subgroup.
+                    saw_blocked = true;
                     continue;
                 }
 
@@ -1030,6 +1083,13 @@ namespace moq::fabric {
                 }
 
                 outgoing.push_back(std::move(out));
+                queued = true;
+            }
+
+            if (!queued && fresh &&
+                (saw_blocked || info_base_->subscribes_.find(track_full_name_hash) != info_base_->subscribes_.end())) {
+                HoldPublish(track_full_name_hash,
+                            HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
             }
         }
 
@@ -1039,7 +1099,17 @@ namespace moq::fabric {
                 continue;
             }
             session->OnConnectionThread(
-              [this, track_full_name_hash, priority, ttl, eflags, out = std::move(out)]() mutable {
+              [this,
+               track_full_name_hash,
+               priority,
+               ttl,
+               type,
+               group_id,
+               subgroup_id,
+               data,
+               open_attempts,
+               eflags,
+               out = std::move(out)]() mutable {
                   if (out.open_stream) {
                       auto opened = out.session->CreateStream(priority);
                       std::shared_ptr<QuicStream> discard;
@@ -1081,6 +1151,34 @@ namespace moq::fabric {
                           out.session->CloseStream(discard, StreamClose::kReset);
                       }
                       if (out.stream == nullptr) {
+                          // The open ran before this connection could allocate a stream, or the
+                          // session was already closing. Retry on a later turn. If it is still
+                          // closed, keep the subgroup until the fallback egress is installed.
+                          if (open_attempts < 2) {
+                              const auto next = open_attempts + 1;
+                              out.session->Defer([this,
+                                                  track_full_name_hash,
+                                                  priority,
+                                                  ttl,
+                                                  type,
+                                                  group_id,
+                                                  subgroup_id,
+                                                  data,
+                                                  next] {
+                                  SendData(track_full_name_hash,
+                                           priority,
+                                           ttl,
+                                           type,
+                                           group_id,
+                                           subgroup_id,
+                                           data,
+                                           next);
+                              });
+                          } else {
+                              std::lock_guard lock(info_base_->mutex_);
+                              HoldPublish(track_full_name_hash,
+                                          HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
+                          }
                           return;
                       }
                   }
@@ -2103,25 +2201,109 @@ namespace moq::fabric {
         DialAfterInboundLoss(host);
     }
 
-    void Engine::MoveSubscriberToBest(NodeIdValueType node_id)
+    void Engine::HoldPublish(std::uint64_t track_hash, HeldPublish publish)
     {
-        std::lock_guard lock(info_base_->mutex_);
-        const auto best_weak = info_base_->GetBestPeerSession(node_id);
-        const auto best = best_weak.lock();
-        if (!best) {
+        if (!publish.data) {
             return;
         }
+        held_publish_[track_hash].push_back(std::move(publish));
+    }
 
-        std::vector<std::uint64_t> tracks;
-        for (const auto& [track_hash, by_source] : info_base_->subscribes_) {
-            if (by_source.contains(node_id)) {
-                tracks.push_back(track_hash);
+    void Engine::ReplayHeldPublishes(const std::vector<std::uint64_t>& tracks)
+    {
+        std::vector<std::pair<std::uint64_t, HeldPublish>> batch;
+        {
+            std::lock_guard lock(info_base_->mutex_);
+            for (const auto track : tracks) {
+                auto it = held_publish_.find(track);
+                if (it == held_publish_.end()) {
+                    continue;
+                }
+                for (auto& item : it->second) {
+                    batch.emplace_back(track, std::move(item));
+                }
+                held_publish_.erase(it);
             }
         }
-        for (const auto track_hash : tracks) {
-            MoveClientTrack(track_hash, node_id, best, best_weak);
+
+        for (auto& [track, item] : batch) {
+            SendData(track,
+                     item.priority,
+                     item.ttl,
+                     item.type,
+                     item.group_id,
+                     item.subgroup_id,
+                     std::move(item.data));
         }
-        MovePeerEgress(node_id, best, best_weak);
+    }
+
+    void Engine::MoveSubscriberToBest(NodeIdValueType node_id)
+    {
+        std::vector<std::uint64_t> tracks;
+        struct IngressReplay
+        {
+            PeerSessionId id{ 0 };
+            std::vector<PeerSession::PendingData> pending;
+        };
+        std::vector<IngressReplay> replays;
+        {
+            std::lock_guard lock(info_base_->mutex_);
+            const auto best_weak = info_base_->GetBestPeerSession(node_id);
+            const auto best = best_weak.lock();
+            if (!best) {
+                return;
+            }
+
+            for (const auto& [track_hash, by_source] : info_base_->subscribes_) {
+                if (by_source.contains(node_id)) {
+                    tracks.push_back(track_hash);
+                }
+            }
+            for (const auto track_hash : tracks) {
+                MoveClientTrack(track_hash, node_id, best, best_weak);
+            }
+            MovePeerEgress(node_id, best, best_weak);
+
+            // An object can arrive before this egress exists, get stashed, and miss the
+            // subscribe refresh that would have replayed it. Send those once the egress is live.
+            for (const auto& [key, egress] : info_base_->peer_fib_) {
+                bool live = false;
+                for (const auto& [egress_id, entry] : egress) {
+                    if (egress_id != 0 && !entry.drain) {
+                        live = true;
+                        break;
+                    }
+                }
+                if (!live || key.first == 0) {
+                    continue;
+                }
+
+                std::shared_ptr<PeerSession> ingress;
+                try {
+                    ingress = GetPeerSession(key.first);
+                } catch (const std::invalid_argument&) {
+                    continue;
+                }
+                auto pending = ingress->TakePending(key.second);
+                if (pending.empty()) {
+                    continue;
+                }
+                replays.push_back(IngressReplay{ key.first, std::move(pending) });
+            }
+        }
+
+        ReplayHeldPublishes(tracks);
+        for (auto& replay : replays) {
+            for (auto& item : replay.pending) {
+                ForwardPeerData(replay.id,
+                                item.is_new_stream,
+                                item.stream_id,
+                                item.header,
+                                item.data,
+                                item.data_offset,
+                                item.flags);
+            }
+        }
     }
 
     bool Engine::OtherSubscriberUses(const std::shared_ptr<PeerSession>& session,
@@ -2565,9 +2747,31 @@ namespace moq::fabric {
         if (status != PeerSession::StatusValue::kDisconnected && map_key != 0) {
             SessionChanged(map_key, PeerSession::StatusValue::kDisconnected, remote);
         } else if (map_key != 0) {
+            // The transport already reported the close. That report can run after the QUIC
+            // connection is cleared, so its session id is 0 and it cannot retarget subscribers.
+            // Purge the real id here, then point the remaining nodes at the path that is left.
+            std::set<NodeIdValueType> was_best;
+            {
+                std::lock_guard lock(info_base_->mutex_);
+                for (const auto& [node_id, weak] : info_base_->nodes_best_) {
+                    if (const auto best = weak.lock(); best && best == session) {
+                        was_best.insert(node_id);
+                    }
+                }
+            }
+            info_base_->DetachAnnounceSession(map_key);
             const auto purged = info_base_->PurgePeerSessionInfo(map_key);
             for (const auto source : purged.gone) {
                 ForwardWithdrawnSource(map_key, source);
+            }
+            for (const auto node_id : was_best) {
+                if (node_id == node_info_.id || node_id == 0) {
+                    continue;
+                }
+                if (std::find(purged.gone.begin(), purged.gone.end(), node_id) != purged.gone.end()) {
+                    continue;
+                }
+                MoveSubscriberToBest(node_id);
             }
         }
 
