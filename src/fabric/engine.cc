@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "engine.h"
 #include "name.h"
+#include "version.h"
 
 #include "fabric/messages/data_header.h"
 
@@ -1468,6 +1469,7 @@ namespace moq::fabric {
                 config_.logger = spdlog::stdout_color_mt(name);
             }
         }
+        SPDLOG_LOGGER_INFO(LOGGER, "moq-fabric version {}", LibraryVersion());
         SPDLOG_LOGGER_INFO(
           LOGGER, "Fabric manager Node ID: {} listening port: {}", config_.node_id, config_.listen_port);
 

@@ -8,9 +8,22 @@ BUILD_JOBS ?= 4
 BUILD_DIR ?= build
 CLANG_FORMAT = clang-format -i
 
+# make release increments this component. major resets minor and bug; minor resets bug.
+ifeq ($(BUMP),major)
+RELEASE_BUMP := major
+else ifeq ($(BUMP),minor)
+RELEASE_BUMP := minor
+else ifeq ($(BUMP),bug)
+RELEASE_BUMP := bug
+else ifeq ($(BUMP),)
+RELEASE_BUMP := bug
+else
+RELEASE_BUMP := invalid
+endif
+
 PROJECTNAME := moq-fabric
 
-.PHONY: all build build-prep clean cclean test cert format help
+.PHONY: all build build-prep clean cclean test cert format help release
 
 # -----------------------------------------
 # Help/other targets
@@ -60,3 +73,55 @@ cert:
 ## format: Format c/c++ code
 format:
 	find include src test examples \( -iname "*.h" -o -iname "*.cc" \) -print0 | xargs -0 ${CLANG_FORMAT}
+
+# Compile the official version, commit VERSION, and tag vMajor.Minor.Bug locally.
+# The default increment is the bug number. BUMP=minor or BUMP=major selects another component.
+# Other builds embed dev-<git commit>.
+## release: Bump VERSION, build that version, commit it, and tag vMajor.Minor.Bug
+release:
+	@set -e; \
+	if [ "$(RELEASE_BUMP)" = "invalid" ]; then \
+		echo "release: BUMP must be major, minor, or bug"; \
+		exit 1; \
+	fi; \
+	git rev-parse --is-inside-work-tree >/dev/null; \
+	if ! git rev-parse --verify HEAD >/dev/null 2>&1; then \
+		echo "release: the repository has no commits yet"; \
+		exit 1; \
+	fi; \
+	dirty=$$(git status --porcelain --untracked-files=no); \
+	if [ -n "$$dirty" ]; then \
+		echo "release: tracked changes are present. Commit or stash them before releasing."; \
+		exit 1; \
+	fi; \
+	version=$$(tr -d '[:space:]' < VERSION); \
+	echo "$$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$' || { \
+		echo "release: VERSION must be major.minor.bug"; \
+		exit 1; \
+	}; \
+	major=$$(printf '%s\n' "$$version" | cut -d. -f1); \
+	minor=$$(printf '%s\n' "$$version" | cut -d. -f2); \
+	bug=$$(printf '%s\n' "$$version" | cut -d. -f3); \
+	if [ "$(RELEASE_BUMP)" = "major" ]; then \
+		major=$$(expr "$$major" + 1); minor=0; bug=0; \
+	elif [ "$(RELEASE_BUMP)" = "minor" ]; then \
+		minor=$$(expr "$$minor" + 1); bug=0; \
+	else \
+		bug=$$(expr "$$bug" + 1); \
+	fi; \
+	new="$$major.$$minor.$$bug"; \
+	if git rev-parse -q --verify "refs/tags/v$$new" >/dev/null; then \
+		echo "release: tag v$$new already exists"; \
+		exit 1; \
+	fi; \
+	printf '%s\n' "$$new" > VERSION; \
+	export MOQ_FABRIC_RELEASE=1; \
+	if ! $(MAKE) build; then \
+		printf '%s\n' "$$version" > VERSION; \
+		echo "release: build failed. VERSION is still $$version"; \
+		exit 1; \
+	fi; \
+	git add -- VERSION; \
+	git commit -m "Bump version to $$new" -- VERSION; \
+	git tag -a "v$$new" -m "moq-fabric $$new"; \
+	echo "Tagged v$$new"
