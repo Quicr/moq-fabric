@@ -153,6 +153,14 @@ namespace moq::fabric {
         return stream;
     }
 
+    void QuicConnection::Post(std::function<void()> fn)
+    {
+        if (!endpoint_ || !endpoint_->active_) {
+            return;
+        }
+        endpoint_->Post(std::move(fn));
+    }
+
     void QuicConnection::Invoke(std::function<void()> fn)
     {
         if (!endpoint_ || !endpoint_->active_) {

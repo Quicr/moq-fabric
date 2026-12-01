@@ -60,7 +60,8 @@ namespace moq::fabric {
                              DataHeader data_header,
                              std::shared_ptr<const std::vector<uint8_t>> data,
                              uint64_t data_offset,
-                             SendFlags eflags);
+                             SendFlags eflags,
+                             int open_attempts = 0);
 
         void Announce(const TrackName& name, Announcement kind, Encoding encoding, bool withdraw = false);
         void Subscribe(const TrackName& name, const SubscribeParams& params);
@@ -101,7 +102,8 @@ namespace moq::fabric {
                       DataType type,
                       uint64_t group_id,
                       uint64_t subgroup_id,
-                      std::shared_ptr<const std::vector<uint8_t>> data);
+                      std::shared_ptr<const std::vector<uint8_t>> data,
+                      int open_attempts = 0);
 
         /// Copy of the current accepted and dialed sessions. Does not include withdrawn peers.
         std::vector<PeerSnapshot> Peers();
@@ -163,6 +165,22 @@ namespace moq::fabric {
          *      that opened them until they end.
          */
         void MoveSubscriberToBest(NodeIdValueType node_id);
+
+        /// A new subgroup that found no live egress. Sent again when one becomes current.
+        struct HeldPublish
+        {
+            uint8_t priority{ 0 };
+            uint32_t ttl{ 0 };
+            DataType type{ DataType::kNewStream };
+            uint64_t group_id{ 0 };
+            uint64_t subgroup_id{ 0 };
+            std::shared_ptr<const std::vector<uint8_t>> data;
+        };
+
+        /// Caller holds info_base_->mutex_.
+        void HoldPublish(std::uint64_t track_hash, HeldPublish publish);
+        /// Send objects held for these tracks. Takes and releases the forwarding lock.
+        void ReplayHeldPublishes(const std::vector<std::uint64_t>& tracks);
         void MoveClientTrack(std::uint64_t track_hash,
                              NodeIdValueType node_id,
                              const std::shared_ptr<PeerSession>& best,
@@ -182,6 +200,9 @@ namespace moq::fabric {
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 
         bool stop_{ false };
+        /// New subgroups skipped because every egress was drained or the stream open failed.
+        /// Touched only while info_base_->mutex_ is held.
+        std::map<std::uint64_t, std::vector<HeldPublish>> held_publish_;
         std::mutex mutex_;
         std::shared_ptr<ForwardingBase> info_base_;
         std::atomic<Delegate*> delegate_{ nullptr };

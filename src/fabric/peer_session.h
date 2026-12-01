@@ -110,6 +110,8 @@ namespace moq::fabric {
         std::shared_ptr<QuicStream> CreateStream(uint8_t priority) const;
         /// Run fn on this session's QUIC thread. Another session's packet thread queues fn and returns.
         void OnConnectionThread(std::function<void()> fn) const;
+        /// Queue fn even when already on this session's QUIC thread.
+        void Defer(std::function<void()> fn) const;
 
         void CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag);
 
