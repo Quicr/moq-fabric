@@ -682,6 +682,7 @@ namespace moq::fabric {
             if (it == info_base_->peer_fib_.end()) {
                 stash = true;
             } else {
+                bool forwarded = false;
                 // TODO(tievens): Replace data_out with new transport multiple data
                 for (auto& [out_peer_sess_id, entry] : it->second) {
                     if (out_peer_sess_id == peer_session_id)
@@ -689,8 +690,11 @@ namespace moq::fabric {
 
                     if (entry.drain && (is_new_stream || eflags.reliable == false)) {
                         // This peer is only finishing streams it already accepted.
+                        // A later refresh of the same egress replays what we stash below.
                         continue;
                     }
+
+                    forwarded = true;
 
                     if (out_peer_sess_id == 0) { // self; Client manager is interested
                         // TODO(tievens): Consider maintaining a client specific si map to avoid second map lookup
@@ -752,6 +756,12 @@ namespace moq::fabric {
                     }
 
                     steps.push_back(std::move(step));
+                }
+
+                // Every current egress is only finishing an older subgroup. Hold the new
+                // object until the subscribe refresh marks an egress current again.
+                if (!forwarded && (is_new_stream || eflags.reliable == false)) {
+                    stash = true;
                 }
             }
         }
@@ -1500,6 +1510,9 @@ namespace moq::fabric {
                         it->second.update_ref = update_ref;
                         it->second.out_sns_id = o_sns_id;
                         it->second.peer_session = peer_sess_weak;
+                        // The subscriber is on this egress again. An older subgroup may still
+                        // be open here; the next subgroup must be accepted, not skipped.
+                        it->second.drain = false;
                     }
                 }
             }
