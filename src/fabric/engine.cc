@@ -682,6 +682,7 @@ namespace moq::fabric {
             if (it == info_base_->peer_fib_.end()) {
                 stash = true;
             } else {
+                bool accepted = false;
                 // TODO(tievens): Replace data_out with new transport multiple data
                 for (auto& [out_peer_sess_id, entry] : it->second) {
                     if (out_peer_sess_id == peer_session_id)
@@ -689,6 +690,7 @@ namespace moq::fabric {
 
                     if (entry.drain && (is_new_stream || eflags.reliable == false)) {
                         // This peer is only finishing streams it already accepted.
+                        // A later refresh of the same egress replays what we stash below.
                         continue;
                     }
 
@@ -713,6 +715,7 @@ namespace moq::fabric {
                               std::make_shared<std::vector<uint8_t>>(data->begin() + data_offset, data->end());
                         }
                         steps.push_back(std::move(step));
+                        accepted = true;
                         continue;
                     }
 
@@ -739,7 +742,9 @@ namespace moq::fabric {
                             if (!is_new_stream) {
                                 // The egress stream is still being opened on the other connection.
                                 // Dropping these bytes leaves the next hop with a header and no object.
-                                entry.QueueDuringOpen(step.key, step.data);
+                                if (entry.QueueDuringOpen(step.key, step.data)) {
+                                    accepted = true;
+                                }
                                 continue;
                             }
                             step.open_stream = true;
@@ -752,6 +757,14 @@ namespace moq::fabric {
                     }
 
                     steps.push_back(std::move(step));
+                    accepted = true;
+                }
+
+                // No egress can take this object yet. Hold it until a subscribe refresh
+                // marks one current again. Counting a drained or gone session as delivered
+                // drops the subgroup.
+                if (!accepted && (is_new_stream || eflags.reliable == false)) {
+                    stash = true;
                 }
             }
         }
@@ -783,7 +796,15 @@ namespace moq::fabric {
             // Opening the egress stream has to run on that connection's packet thread. Doing it
             // from the ingress thread and waiting deadlocks when the egress thread is forwarding
             // the other direction back here.
-            session->OnConnectionThread([this, peer_session_id, data_header, eflags, step = std::move(step)]() mutable {
+            session->OnConnectionThread([this,
+                                          peer_session_id,
+                                          data_header,
+                                          eflags,
+                                          data,
+                                          data_offset,
+                                          is_new_stream,
+                                          stream_id,
+                                          step = std::move(step)]() mutable {
                 if (step.open_stream) {
                     auto opened = step.session->CreateStream(data_header.priority);
                     std::shared_ptr<QuicStream> discard;
@@ -820,6 +841,15 @@ namespace moq::fabric {
                         step.session->CloseStream(discard, StreamClose::kReset);
                     }
                     if (step.stream == nullptr) {
+                        // The connection went away while this open was waiting on its thread.
+                        // Keep the original object so the next subscribe refresh sends it.
+                        try {
+                            if (auto ingress = GetPeerSession(peer_session_id)) {
+                                ingress->StashPending(PeerSession::PendingData{
+                                  is_new_stream, stream_id, data_header, std::move(data), data_offset, eflags });
+                            }
+                        } catch (const std::invalid_argument&) {
+                        }
                         return;
                     }
                 }
@@ -1500,6 +1530,9 @@ namespace moq::fabric {
                         it->second.update_ref = update_ref;
                         it->second.out_sns_id = o_sns_id;
                         it->second.peer_session = peer_sess_weak;
+                        // The subscriber is on this egress again. An older subgroup may still
+                        // be open here; the next subgroup must be accepted, not skipped.
+                        it->second.drain = false;
                     }
                 }
             }

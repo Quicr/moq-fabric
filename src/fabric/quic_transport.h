@@ -145,6 +145,7 @@ namespace moq::fabric {
 
         void StartThread();
         void Drain();
+        bool Posted();
         void Post(std::function<void()> fn);
         void Run(std::function<void()> fn);
         std::shared_ptr<QuicConnection> Adopt(picoquic_cnx_t* cnx);

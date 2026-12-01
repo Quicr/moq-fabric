@@ -319,9 +319,10 @@ namespace moq::fabric {
 
         auto [__, is_new] = sns.nodes.emplace(sub_node_id);
 
-        if (is_new) {
-            SendSns(sns, false);
-        }
+        // A node that is already in the set still needs a refresh. The next hop may have
+        // drained this egress while an older subgroup finishes, and it will not accept the
+        // next subgroup until it hears that the subscriber is current again.
+        SendSns(sns, false);
 
         return { it->second.id, is_new };
     }

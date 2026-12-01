@@ -48,7 +48,7 @@ if(NOT TARGET picoquic-core)
     CPMAddPackage(
         NAME picoquic
         GITHUB_REPOSITORY private-octopus/picoquic
-        GIT_TAG v2026.10.22.70b5fd5
+        GIT_TAG v2026.11.16.e71ab16
         OPTIONS
             "BUILD_DEMO OFF"
             "BUILD_HTTP OFF"
@@ -57,6 +57,21 @@ if(NOT TARGET picoquic-core)
             "BUILD_PQBENCH OFF"
             "PICOQUIC_FETCH_PTLS ON"
     )
+    if(WIN32 AND TARGET picoquic-core)
+        get_target_property(_picoquic_src picoquic-core SOURCE_DIR)
+        if(_picoquic_src)
+            set(_picoquic_sockloop "${_picoquic_src}/picoquic/sockloop.c")
+            execute_process(
+                COMMAND ${CMAKE_COMMAND}
+                    -DSOURCE=${_picoquic_sockloop}
+                    -P ${CMAKE_CURRENT_LIST_DIR}/cmake/PatchPicoquicWindows.cmake
+                RESULT_VARIABLE _picoquic_patch_result
+            )
+            if(NOT _picoquic_patch_result EQUAL 0)
+                message(FATAL_ERROR "Failed to patch picoquic Windows receive handling")
+            endif()
+        endif()
+    endif()
     # picotls.h includes wincompat.h. That header lives in the Visual Studio
     # tree, which the CMake build does not put on the include path. gettimeofday
     # is implemented next to it. The picotls test programs are not part of this
