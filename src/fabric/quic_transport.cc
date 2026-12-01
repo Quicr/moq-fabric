@@ -469,6 +469,12 @@ namespace moq::fabric {
         }
     }
 
+    bool QuicEndpoint::Posted()
+    {
+        std::lock_guard lock(queue_mutex_);
+        return !queue_.empty();
+    }
+
     void QuicEndpoint::Run(std::function<void()> fn)
     {
         if (!active_) {
@@ -543,7 +549,10 @@ namespace moq::fabric {
         return 0;
     }
 
-    int QuicEndpoint::LoopCallback(picoquic_quic_t*, picoquic_packet_loop_cb_enum cb_mode, void* callback_ctx, void*)
+    int QuicEndpoint::LoopCallback(picoquic_quic_t*,
+                                   picoquic_packet_loop_cb_enum cb_mode,
+                                   void* callback_ctx,
+                                   void* callback_arg)
     {
         tls_in_packet_loop = true;
         auto* endpoint = static_cast<QuicEndpoint*>(callback_ctx);
@@ -552,8 +561,20 @@ namespace moq::fabric {
         }
         if (cb_mode == picoquic_packet_loop_ready) {
             endpoint->network_thread_id_ = std::this_thread::get_id();
-        } else if (cb_mode == picoquic_packet_loop_wake_up) {
+            // Poll this queue before each wait. A posted send then runs even when the
+            // Windows wait returns a socket event instead of the wake event.
+            if (callback_arg != nullptr) {
+                static_cast<picoquic_packet_loop_options_t*>(callback_arg)->do_time_check = 1;
+            }
+            return 0;
+        }
+
+        if (cb_mode == picoquic_packet_loop_wake_up || cb_mode == picoquic_packet_loop_after_receive ||
+            cb_mode == picoquic_packet_loop_after_send || cb_mode == picoquic_packet_loop_time_check) {
             endpoint->Drain();
+            if (cb_mode == picoquic_packet_loop_time_check && callback_arg != nullptr && endpoint->Posted()) {
+                static_cast<packet_loop_time_check_arg_t*>(callback_arg)->delta_t = 0;
+            }
         }
         return 0;
     }
