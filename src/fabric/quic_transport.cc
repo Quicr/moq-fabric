@@ -20,7 +20,10 @@ picoquic_init_transport_parameters(picoquic_tp_t* tp);
 namespace moq::fabric {
     namespace {
         constexpr char kAlpn[] = "moq-fabric";
-        constexpr uint64_t kIdleTimeoutMs = 5000;
+        // Longer than the integration tests wait for a fallback subgroup. A quiet
+        // Windows socket must not idle the via out before that send is drained.
+        constexpr uint64_t kIdleTimeoutMs = 20000;
+        constexpr uint64_t kKeepAliveUs = 1000000;
         thread_local bool tls_in_packet_loop = false;
 
         bool IsBidirectional(uint64_t stream_id)
@@ -520,7 +523,7 @@ namespace moq::fabric {
         }
 
         picoquic_set_callback(cnx, &QuicConnection::Callback, connection.get());
-        picoquic_enable_keep_alive(cnx, kIdleTimeoutMs * 500);
+        picoquic_enable_keep_alive(cnx, kKeepAliveUs);
         picoquic_set_feedback_loss_notification(cnx, 1);
         if (on_accept_) {
             on_accept_(connection);
@@ -619,7 +622,7 @@ namespace moq::fabric {
 
             connection->SetHandlers(handlers);
             picoquic_set_callback(cnx, &QuicConnection::Callback, connection.get());
-            picoquic_enable_keep_alive(cnx, kIdleTimeoutMs * 500);
+            picoquic_enable_keep_alive(cnx, kKeepAliveUs);
             picoquic_set_feedback_loss_notification(cnx, 1);
         });
 
