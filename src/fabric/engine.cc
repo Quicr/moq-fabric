@@ -422,7 +422,10 @@ namespace moq::fabric {
         // ignore
     }
 
-    void Engine::AnnounceInfoReceived(PeerSessionId peer_session_id, const AnnounceInfo& announce_info, bool withdraw)
+    void Engine::AnnounceInfoReceived(PeerSessionId peer_session_id,
+                                      const AnnounceInfo& announce_info,
+                                      bool withdraw,
+                                      bool source_gone)
     try {
         auto th = TrackHash(announce_info.track.name_space, announce_info.track.name);
         SPDLOG_LOGGER_INFO(LOGGER,
@@ -437,9 +440,24 @@ namespace moq::fabric {
                            static_cast<int>(announce_info.details.flags),
                            static_cast<int>(announce_info.details.encoding));
 
-        auto peer_session = GetPeerSession(peer_session_id);
-        if (not withdraw && !info_base_->AddAnnounce(announce_info)) {
-            // A publisher has one encoding. The first announce keeps it.
+        // This node published the announce. A peer echoing it, or withdrawing it, must not
+        // erase that publish or flood the withdraw back out.
+        if (announce_info.track.source_node_id == node_info_.id) {
+            SPDLOG_LOGGER_DEBUG(LOGGER,
+                                "Ignoring echoed announce fullname: {} withdraw: {}",
+                                announce_info.track.fullname_hash,
+                                withdraw);
+            return;
+        }
+
+        // A message from a session that is already gone is dropped. GetPeerSession throws.
+        (void)GetPeerSession(peer_session_id);
+        const bool updated = !withdraw ? info_base_->AddAnnounce(announce_info, peer_session_id)
+                                       : (source_gone ? info_base_->RemoveAnnounce(announce_info)
+                                                      : info_base_->RemoveAnnounce(announce_info, peer_session_id));
+        if (!updated && !withdraw) {
+            // A publisher has one encoding. The first announce keeps it. The session is
+            // recorded either way, so a later withdraw from this path is not the last copy.
             std::lock_guard lock(info_base_->mutex_);
             const auto stored = info_base_->announces_.find(announce_info.track.fullname_hash);
             if (stored != info_base_->announces_.end()) {
@@ -457,8 +475,8 @@ namespace moq::fabric {
             return;
         }
 
-        if (withdraw && !info_base_->RemoveAnnounce(announce_info)) {
-            // Don't send to other peers if we don't have state (loop)
+        if (withdraw && !updated) {
+            // Another session still carries it, or this session had no copy. Don't flood.
             return;
         }
 
@@ -474,7 +492,8 @@ namespace moq::fabric {
 
         // A session drop withdraws announces whose source node is already gone. The client
         // manager keeps that publish: the same node advertises it again when the peer returns.
-        // An explicit withdraw arrives while the source is still reachable, and that one is delivered.
+        // An explicit withdraw is delivered only once no other session still carries it.
+        // One path losing the origin must not unpublish a track another session still advertises.
         bool source_reachable = announce_info.track.source_node_id == node_info_.id;
         if (!source_reachable) {
             std::lock_guard lock(info_base_->mutex_);
@@ -596,9 +615,19 @@ namespace moq::fabric {
                             }
                         }
                     }
+                    // The source node is gone, so every session's copy is withdrawn. A withdraw
+                    // from one live session does not do this while another session still has it.
                     for (auto& info : drop_announces) {
-                        AnnounceInfoReceived(peer_session_id, info, true);
+                        for (const auto& message : AnnounceMessages(info)) {
+                            AnnounceInfoReceived(peer_session_id, message, true, true);
+                        }
                     }
+                }
+
+                // This session is no longer a carrier. A kind another session still advertises
+                // stays. A kind nobody else carries stays stored until an explicit withdraw.
+                if (peer_session_id != 0) {
+                    info_base_->DetachAnnounceSession(peer_session_id);
                 }
 
                 // Remove all announces if no active peering sessions exists
@@ -623,22 +652,7 @@ namespace moq::fabric {
                     // Announcements learned from peers are already withdrawn with those nodes.
                     // This node's own announcements stay, so the next session advertises them
                     // and the client manager starts the publish again.
-                    std::lock_guard lock(info_base_->mutex_);
-                    for (auto it = info_base_->announces_.begin(); it != info_base_->announces_.end();) {
-                        auto& by_source = it->second;
-                        for (auto source = by_source.begin(); source != by_source.end();) {
-                            if (source->first == node_info_.id) {
-                                ++source;
-                            } else {
-                                source = by_source.erase(source);
-                            }
-                        }
-                        if (by_source.empty()) {
-                            it = info_base_->announces_.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
+                    info_base_->DropLearnedAnnounces(node_info_.id);
                 }
 
                 break;
@@ -2565,6 +2579,7 @@ namespace moq::fabric {
         if (status != PeerSession::StatusValue::kDisconnected && map_key != 0) {
             SessionChanged(map_key, PeerSession::StatusValue::kDisconnected, remote);
         } else if (map_key != 0) {
+            info_base_->DetachAnnounceSession(map_key);
             const auto purged = info_base_->PurgePeerSessionInfo(map_key);
             for (const auto source : purged.gone) {
                 ForwardWithdrawnSource(map_key, source);

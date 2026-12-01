@@ -155,19 +155,40 @@ namespace moq::fabric {
         std::optional<SubscribeInfo> GetSubscribe(uint64_t track_fullname_hash, NodeIdValueType src_node_id);
 
         /**
-         * @brief Add or update announce in the info base
-         * @details This will add or update a announce in the info base.
+         * @brief Add or update an announce in the info base
          *
-         * @returns True if subscribe is new
+         * @details A local publish uses the single-argument form. A peer advertisement names
+         *      the session that carried it. The same announce on another session stays one
+         *      entry, and a second copy does not count as new.
+         *
+         * @returns True if this announcement kind was not stored before
          */
         bool AddAnnounce(const AnnounceInfo& announce_info);
+        bool AddAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id);
 
         /**
-         * @brief Remove announce from the info base
+         * @brief Remove an announce from the info base
          *
-         * @returns True if the announce was removed
+         * @details The session overload drops only that peer's advertisement. The kind stays
+         *      while another session still carries it. The single-argument form drops the kind
+         *      from every session, which is what a local unpublish and a gone source use.
+         *
+         * @returns True if the announcement kind was removed
          */
         bool RemoveAnnounce(const AnnounceInfo& announce_info);
+        bool RemoveAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id);
+
+        /**
+         * @brief Forget announces carried by a session that disconnected
+         *
+         * @details Kinds that no remaining session carries stay stored. The next explicit
+         *      withdraw, or the source leaving the node table, removes them. A flap then
+         *      does not unpublish a track the application still has.
+         */
+        void DetachAnnounceSession(PeerSessionId session_id);
+
+        /// Drop every announce learned from a peer. Announces this node published stay.
+        void DropLearnedAnnounces(NodeIdValueType self);
 
         /**
          * @brief Get matching (prefix matched) announce source node Ids
@@ -418,6 +439,18 @@ namespace moq::fabric {
             std::optional<std::chrono::steady_clock::time_point> discard_at;
         };
 
+        /// Sessions currently advertising an announce, and kinds whose sessions have all gone.
+        struct AnnounceCarriers
+        {
+            std::map<PeerSessionId, uint8_t> sessions;
+            uint8_t detached{ 0 };
+        };
+
+        bool StoreAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id);
+        bool ClearAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id);
+        void IndexAnnouncePrefix(const AnnounceInfo& announce_info);
+        void UnindexAnnouncePrefix(const AnnounceInfo& announce_info);
+
         static std::vector<std::size_t> PrefixHashNamespaceTuples(const NameSpace& name_space);
         void NoteSourceUnreachableUnlocked(NodeIdValueType source, std::chrono::steady_clock::time_point now);
         void NoteSourceReachableUnlocked(NodeIdValueType source);
@@ -425,6 +458,9 @@ namespace moq::fabric {
 
         NodeIdValueType local_node_id_{ 0 };
         std::map<std::pair<std::uint64_t, NodeIdValueType>, SubscribeSeqRecord> subscribe_seq_;
+        /// Peer sessions that advertised each announce. A local publish has no entry, so a
+        /// peer withdraw cannot erase it. Keyed like announces_.
+        std::map<std::uint64_t, std::map<NodeIdValueType, AnnounceCarriers>> announce_carriers_;
     };
 
     /// Writes track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.

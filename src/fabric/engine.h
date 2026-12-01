@@ -43,7 +43,12 @@ namespace moq::fabric {
                                     SubscribeInfo& subscribe_info,
                                     bool withdraw,
                                     bool ignore_sequence = false);
-        void AnnounceInfoReceived(PeerSessionId peer_session_id, const AnnounceInfo& announce_info, bool withdraw);
+        /// source_gone withdraws the announce from every session. The source has left the node
+        /// table, so one session's copy is not the whole advertisement.
+        void AnnounceInfoReceived(PeerSessionId peer_session_id,
+                                  const AnnounceInfo& announce_info,
+                                  bool withdraw,
+                                  bool source_gone = false);
 
         void SessionChanged(PeerSessionId peer_session_id,
                             PeerSession::StatusValue status,
