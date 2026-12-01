@@ -593,16 +593,6 @@ namespace moq::fabric {
                     PropagateNodeInfo(node, true);
                 }
 
-                for (const auto node_id : was_best) {
-                    if (node_id == node_info_.id || node_id == 0) {
-                        continue;
-                    }
-                    if (std::find(gone.begin(), gone.end(), node_id) != gone.end()) {
-                        continue;
-                    }
-                    MoveSubscriberToBest(node_id);
-                }
-
                 if (!gone.empty()) {
                     std::vector<AnnounceInfo> drop_announces;
                     {
@@ -628,6 +618,18 @@ namespace moq::fabric {
                 // stays. A kind nobody else carries stays stored until an explicit withdraw.
                 if (peer_session_id != 0) {
                     info_base_->DetachAnnounceSession(peer_session_id);
+                }
+
+                // Refresh after the withdraws. A subscribe sent first is dropped when the next
+                // hop applies the withdraw, and the subgroup then has no egress.
+                for (const auto node_id : was_best) {
+                    if (node_id == node_info_.id || node_id == 0) {
+                        continue;
+                    }
+                    if (std::find(gone.begin(), gone.end(), node_id) != gone.end()) {
+                        continue;
+                    }
+                    MoveSubscriberToBest(node_id);
                 }
 
                 // Remove all announces if no active peering sessions exists
@@ -2579,10 +2581,31 @@ namespace moq::fabric {
         if (status != PeerSession::StatusValue::kDisconnected && map_key != 0) {
             SessionChanged(map_key, PeerSession::StatusValue::kDisconnected, remote);
         } else if (map_key != 0) {
+            // The transport already reported the close. That report can run after the QUIC
+            // connection is cleared, so its session id is 0 and it cannot retarget subscribers.
+            // Purge the real id here, then point the remaining nodes at the path that is left.
+            std::set<NodeIdValueType> was_best;
+            {
+                std::lock_guard lock(info_base_->mutex_);
+                for (const auto& [node_id, weak] : info_base_->nodes_best_) {
+                    if (const auto best = weak.lock(); best && best == session) {
+                        was_best.insert(node_id);
+                    }
+                }
+            }
             info_base_->DetachAnnounceSession(map_key);
             const auto purged = info_base_->PurgePeerSessionInfo(map_key);
             for (const auto source : purged.gone) {
                 ForwardWithdrawnSource(map_key, source);
+            }
+            for (const auto node_id : was_best) {
+                if (node_id == node_info_.id || node_id == 0) {
+                    continue;
+                }
+                if (std::find(purged.gone.begin(), purged.gone.end(), node_id) != purged.gone.end()) {
+                    continue;
+                }
+                MoveSubscriberToBest(node_id);
             }
         }
 
