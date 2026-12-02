@@ -570,6 +570,7 @@ namespace moq::fabric {
                 ForwardingBase::SessionPurge purged;
                 if (!stop_)
                     purged = info_base_->PurgePeerSessionInfo(peer_session_id);
+                ClosePurgedStreams(peer_session_id, purged);
                 const auto& gone = purged.gone;
 
                 std::vector<SubscribeInfo> remove_sub;
@@ -800,9 +801,16 @@ namespace moq::fabric {
             if (step.to_delegate) {
                 if (auto* delegate = LoadDelegate()) {
                     if (eflags.reliable) {
-                        delegate->OnPeerData(step.track_hash, is_new_stream, stream_id, step.client_data);
+                        delegate->OnPeerData(
+                          peer_session_id, step.track_hash, is_new_stream, stream_id, step.client_data);
                     } else {
-                        delegate->OnPeerData(step.track_hash, false, std::nullopt, step.client_data);
+                        delegate->OnPeerData(peer_session_id, step.track_hash, false, std::nullopt, step.client_data);
+                    }
+                    // The first object is delivered before the stream is recorded. A session that
+                    // disappears in that gap has already lost its forwarding entry, so close here.
+                    if (eflags.reliable && is_new_stream &&
+                        !info_base_->NoteLocalStream(peer_session_id, stream_id, step.track_hash)) {
+                        delegate->OnPeerStreamClosed(peer_session_id, step.track_hash, stream_id, true);
                     }
                 }
                 continue;
@@ -2572,6 +2580,22 @@ namespace moq::fabric {
         }
     }
 
+    void Engine::ClosePurgedStreams(PeerSessionId session_id, const ForwardingBase::SessionPurge& purged)
+    {
+        if (purged.streams.empty()) {
+            return;
+        }
+        auto* delegate = LoadDelegate();
+        if (delegate == nullptr) {
+            return;
+        }
+
+        // The QUIC connection is already gone, so these streams will not finish or reset on their own.
+        for (const auto& stream : purged.streams) {
+            delegate->OnPeerStreamClosed(session_id, stream.track_hash, stream.stream_id, true);
+        }
+    }
+
     void Engine::CloseStream(PeerSessionId peer_session_id,
                              SubscribeNodeSetId sns,
                              uint64_t stream_id,
@@ -2582,6 +2606,9 @@ namespace moq::fabric {
         std::lock_guard engine_lock(mutex_);
         std::lock_guard ib_lock(info_base_->mutex_);
 
+        // A purge of this session must not close the stream again after this callback.
+        info_base_->ForgetLocalStream(peer_session_id, stream_id);
+
         // Close all egress peer streams related to the ingress stream close
         auto it = info_base_->peer_fib_.find({ peer_session_id, sns });
         std::vector<PeerSessionId> finished_drains;
@@ -2590,7 +2617,8 @@ namespace moq::fabric {
                 if (out_peer_sess_id == 0) {
                     // Client manager
                     if (auto* delegate = LoadDelegate()) {
-                        delegate->OnPeerStreamClosed(track_fullname_hash, stream_id, flag == StreamClose::kReset);
+                        delegate->OnPeerStreamClosed(
+                          peer_session_id, track_fullname_hash, stream_id, flag == StreamClose::kReset);
                     }
 
                     continue;
@@ -2763,6 +2791,7 @@ namespace moq::fabric {
             }
             info_base_->DetachAnnounceSession(map_key);
             const auto purged = info_base_->PurgePeerSessionInfo(map_key);
+            ClosePurgedStreams(map_key, purged);
             for (const auto source : purged.gone) {
                 ForwardWithdrawnSource(map_key, source);
             }

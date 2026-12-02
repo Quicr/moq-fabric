@@ -198,6 +198,35 @@ TEST_CASE("Announce withdraw is per session")
     CHECK(base.prefix_lookup_announces_.empty());
 }
 
+TEST_CASE("Purged session reports streams delivered locally")
+{
+    using namespace moq::fabric;
+
+    ForwardingBase base;
+    base.peer_fib_.try_emplace({ 1, 7 });
+    base.peer_fib_.try_emplace({ 2, 7 });
+
+    CHECK(base.NoteLocalStream(1, 91, 100));
+    CHECK(base.NoteLocalStream(1, 91, 100));
+    CHECK(base.NoteLocalStream(1, 92, 100));
+    CHECK(base.NoteLocalStream(2, 91, 200));
+    CHECK_FALSE(base.NoteLocalStream(3, 5, 300));
+
+    base.ForgetLocalStream(1, 92);
+
+    const auto purged = base.PurgePeerSessionInfo(1);
+    REQUIRE(purged.streams.size() == 1);
+    CHECK(purged.streams[0].stream_id == 91);
+    CHECK(purged.streams[0].track_hash == 100);
+    CHECK(base.peer_fib_.find({ 1, 7 }) == base.peer_fib_.end());
+    CHECK(base.PurgePeerSessionInfo(1).streams.empty());
+
+    const auto other = base.PurgePeerSessionInfo(2);
+    REQUIRE(other.streams.size() == 1);
+    CHECK(other.streams[0].stream_id == 91);
+    CHECK(other.streams[0].track_hash == 200);
+}
+
 namespace {
     moq::fabric::SubscribeInfo Subscribe(std::uint64_t hash, moq::fabric::NodeIdValueType source, std::uint16_t seq)
     {

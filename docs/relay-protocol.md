@@ -212,7 +212,7 @@ An object is the application payload plus a fabric header on a datagram and on t
 
 On fan-out of a datagram or a new stream, the SNS id at byte offset 2 is replaced with the egress SNS id. The rest of the datagram, and the rest of a stream, is copied through. The local subscriber receives the payload with the fabric header removed.
 
-A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. `OnPeerStreamClosed` follows when that stream ends. `reset` is true when the peer reset it.
+A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. `session_id` is the ingress peering session, and the stream id is unique only there. `OnPeerStreamClosed` follows when that stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
 ## Messages
 
