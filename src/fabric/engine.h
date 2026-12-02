@@ -196,6 +196,8 @@ namespace moq::fabric {
         void ReleaseDrainedPeerEgress(PeerSessionId ingress_id, SubscribeNodeSetId sns, PeerSessionId egress_id);
 
         static void CloseFibStreams(ForwardingBase::FibEntry& entry);
+        /// Tell the delegate that streams delivered from a purged session will not close on their own.
+        void ClosePurgedStreams(PeerSessionId session_id, const ForwardingBase::SessionPurge& purged);
 
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 

@@ -64,12 +64,28 @@ namespace moq::fabric {
         /// sequence retention interval.
         bool RemoveNode(PeerSessionId peer_session_id, NodeIdValueType node_id);
 
+        /// One ingress stream whose objects were delivered to the local subscriber.
+        struct DeliveredStream
+        {
+            std::uint64_t track_hash{ 0 };
+            std::uint64_t stream_id{ 0 };
+        };
+
         /// Nodes that were reached only through the purged session, with the advertisement to withdraw.
         struct SessionPurge
         {
             std::vector<NodeIdValueType> gone;
             std::vector<NodeInfo> nodes;
+            /// Local streams from this session. It is gone, so they will not receive a QUIC close.
+            std::vector<DeliveredStream> streams;
         };
+
+        /// Remember an ingress stream delivered to the local subscriber.
+        /// Returns false when that session's forwarding state is already gone, so the caller closes it now.
+        bool NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, std::uint64_t track_hash);
+
+        /// The ingress stream closed. A later purge of the session must not close it again.
+        void ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id);
 
         /**
          * @brief Drop forwarding state installed by one peering session
@@ -424,6 +440,9 @@ namespace moq::fabric {
          *   on peer disconnect/cleanup.
          */
         std::map<PeerSessionId, std::set<NodeIdValueType>> nodes_by_peer_session_;
+
+        /// Ingress streams delivered locally, by session id then stream id. The value is the track hash.
+        std::map<PeerSessionId, std::map<std::uint64_t, std::uint64_t>> local_streams_;
         // Recursive so a callback on the network thread can re-enter while a forwarding update holds it.
         // Two relays on one node run on different QUIC threads and both update these tables.
         mutable std::recursive_mutex mutex_;

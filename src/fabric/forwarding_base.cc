@@ -191,7 +191,49 @@ namespace moq::fabric {
             }
         }
 
+        if (auto streams = local_streams_.find(peer_session_id); streams != local_streams_.end()) {
+            result.streams.reserve(streams->second.size());
+            for (const auto& [stream_id, track_hash] : streams->second) {
+                result.streams.push_back(DeliveredStream{ track_hash, stream_id });
+            }
+            local_streams_.erase(streams);
+        }
+
         return result;
+    }
+
+    bool ForwardingBase::NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, std::uint64_t track_hash)
+    {
+        std::lock_guard _(mutex_);
+
+        // Purged sessions have no ingress entries. Recording the stream now would keep it past the
+        // only chance to tell the subscriber, so the caller closes it immediately.
+        bool live{ false };
+        for (const auto& [key, _] : peer_fib_) {
+            if (key.first == session_id) {
+                live = true;
+                break;
+            }
+        }
+        if (!live) {
+            return false;
+        }
+
+        local_streams_[session_id][stream_id] = track_hash;
+        return true;
+    }
+
+    void ForwardingBase::ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id)
+    {
+        std::lock_guard _(mutex_);
+        auto streams = local_streams_.find(session_id);
+        if (streams == local_streams_.end()) {
+            return;
+        }
+        streams->second.erase(stream_id);
+        if (streams->second.empty()) {
+            local_streams_.erase(streams);
+        }
     }
 
     bool ForwardingBase::HasSubscribers(const SubscribeInfo& subscribe_info)

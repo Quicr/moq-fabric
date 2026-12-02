@@ -605,7 +605,8 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerData(std::uint64_t track_hash,
+            void OnPeerData(std::uint64_t,
+                            std::uint64_t track_hash,
                             bool,
                             std::optional<std::uint64_t>,
                             std::shared_ptr<const std::vector<uint8_t>> data) override

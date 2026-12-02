@@ -457,7 +457,7 @@ Reset a subgroup the receiver should discard:
 peers.EndSubgroup(track_hash, kGroup, kSubgroup, /*reset=*/true);
 ```
 
-The subscriber receives payload bytes in `Delegate::OnPeerData`. For a datagram, `is_new_stream` is false and `stream_id` is empty. For a stream object, `stream_id` is set and `is_new_stream` is true on the first object of that QUIC stream. `OnPeerStreamClosed` follows when the peer closes that stream. `reset` is true when the peer reset it.
+The subscriber receives payload bytes in `Delegate::OnPeerData`. `session_id` is the ingress peering session. A QUIC stream id is unique only on that session. For a datagram, `is_new_stream` is false and `stream_id` is empty. For a stream object, `stream_id` is set and `is_new_stream` is true on the first object of that QUIC stream. `OnPeerStreamClosed` follows when the peer closes that stream. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
 ## Delegate
 
@@ -477,12 +477,14 @@ class Delegate {
                                  bool withdrawn);
     virtual void OnPeerTrack(const TrackName& name, Encoding encoding, bool withdrawn);
 
-    virtual void OnPeerData(std::uint64_t track_hash,
+    virtual void OnPeerData(std::uint64_t session_id,
+                        std::uint64_t track_hash,
                         bool is_new_stream,
                         std::optional<std::uint64_t> stream_id,
                         std::shared_ptr<const std::vector<uint8_t>> data);
 
-    virtual void OnPeerStreamClosed(std::uint64_t track_hash,
+    virtual void OnPeerStreamClosed(std::uint64_t session_id,
+                                    std::uint64_t track_hash,
                                     std::uint64_t stream_id,
                                     bool reset);
 
@@ -499,8 +501,8 @@ Every method has an empty default. Override the ones the application handles.
 | `OnPeerUnsubscribe` | That peered subscribe was withdrawn. `subscribers_remain` is true when some other peer still wants the track. |
 | `OnPeerNamespace` | A peer announced or withdrew a namespace. `encoding` is the publisher's MoQT draft. `withdrawn` is true on withdraw. |
 | `OnPeerTrack` | A peer announced or withdrew one track. `encoding` is the publisher's MoQT draft. |
-| `OnPeerData` | Object bytes for a name this node subscribed to. |
-| `OnPeerStreamClosed` | The peer closed the stream that carried objects for `track_hash`. |
+| `OnPeerData` | Object bytes for a name this node subscribed to. `session_id` and `stream_id` identify the ingress stream. |
+| `OnPeerStreamClosed` | The peer closed the stream that carried objects for `track_hash`, or the ingress session was purged. |
 | `OnPeerUp` | An outbound or accepted session finished its handshake. `session_id` identifies that QUIC connection. |
 | `OnPeerDown` | That session disconnected. Subscriptions learned only through it are withdrawn. |
 
@@ -539,12 +541,13 @@ class RelayApp : public moq::fabric::Delegate {
         }
     }
 
-    void OnPeerData(std::uint64_t track_hash,
+    void OnPeerData(std::uint64_t session_id,
+                std::uint64_t track_hash,
                 bool is_new_stream,
                 std::optional<std::uint64_t> stream_id,
                 std::shared_ptr<const std::vector<uint8_t>> data) override
     {
-        deliver_to_local_subscriber(track_hash, is_new_stream, stream_id, data);
+        deliver_to_local_subscriber(session_id, track_hash, is_new_stream, stream_id, data);
     }
 
     void OnPeerUp(std::uint64_t session_id) override { note_session(session_id, true); }
@@ -557,6 +560,7 @@ class RelayApp : public moq::fabric::Delegate {
     std::vector<uint8_t> current_object(std::uint64_t) const;
     void stop_publishing(std::uint64_t);
     void deliver_to_local_subscriber(std::uint64_t,
+                                     std::uint64_t,
                                      bool,
                                      std::optional<std::uint64_t>,
                                      const std::shared_ptr<const std::vector<uint8_t>>&);
