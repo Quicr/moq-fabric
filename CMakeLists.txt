@@ -5,8 +5,16 @@ cmake_minimum_required(VERSION 3.16)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
+# Official major.minor.bug. `make release` increments the bug number and tags vMajor.Minor.Bug.
+# A build that is not `make release` embeds dev-<git commit> instead of this value.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MOQ_FABRIC_OFFICIAL_VERSION)
+string(STRIP "${MOQ_FABRIC_OFFICIAL_VERSION}" MOQ_FABRIC_OFFICIAL_VERSION)
+if(NOT MOQ_FABRIC_OFFICIAL_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "VERSION must be major.minor.bug, found '${MOQ_FABRIC_OFFICIAL_VERSION}'")
+endif()
+
 project(moq-fabric
-        VERSION 0.1.0
+        VERSION ${MOQ_FABRIC_OFFICIAL_VERSION}
         DESCRIPTION "C++ library for a Media Over QUIC (MoQ) relay fabric"
         LANGUAGES CXX)
 
@@ -124,6 +132,59 @@ add_library(moq-fabric STATIC
     src/fabric/messages/data_header.cc
 )
 add_library(moq::fabric ALIAS moq-fabric)
+
+# `make release` exports MOQ_FABRIC_RELEASE=1. Every other configure embeds dev-<commit>.
+# `make build` configures on every run, so the hash tracks HEAD. The request file is
+# rewritten only when the string changes, and that file is the source of the generated unit.
+if("$ENV{MOQ_FABRIC_RELEASE}" STREQUAL "1")
+    set(MOQ_FABRIC_VERSION_STRING "${MOQ_FABRIC_OFFICIAL_VERSION}")
+else()
+    execute_process(
+        COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+        OUTPUT_VARIABLE _moq_fabric_git_hash
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _moq_fabric_git_result
+        ERROR_QUIET
+    )
+    if(NOT _moq_fabric_git_result EQUAL 0 OR NOT _moq_fabric_git_hash MATCHES "^[0-9a-fA-F]+$")
+        set(MOQ_FABRIC_VERSION_STRING "dev-unknown")
+    else()
+        string(TOLOWER "${_moq_fabric_git_hash}" _moq_fabric_git_hash)
+        set(MOQ_FABRIC_VERSION_STRING "dev-${_moq_fabric_git_hash}")
+    endif()
+endif()
+
+set(_moq_fabric_version_request "${CMAKE_CURRENT_BINARY_DIR}/generated/moq-fabric-version.txt")
+set(_moq_fabric_version_write TRUE)
+if(EXISTS "${_moq_fabric_version_request}")
+    file(READ "${_moq_fabric_version_request}" _moq_fabric_version_current)
+    string(STRIP "${_moq_fabric_version_current}" _moq_fabric_version_current)
+    if(_moq_fabric_version_current STREQUAL "${MOQ_FABRIC_VERSION_STRING}")
+        set(_moq_fabric_version_write FALSE)
+    endif()
+endif()
+if(_moq_fabric_version_write)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    file(WRITE "${_moq_fabric_version_request}" "${MOQ_FABRIC_VERSION_STRING}\n")
+endif()
+
+set(MOQ_FABRIC_VERSION_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/moq_fabric_version.cc")
+add_custom_command(
+    OUTPUT "${MOQ_FABRIC_VERSION_SOURCE}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DREQUEST=${_moq_fabric_version_request}"
+        "-DTMP=${MOQ_FABRIC_VERSION_SOURCE}.tmp"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteVersion.cmake"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${MOQ_FABRIC_VERSION_SOURCE}.tmp"
+        "${MOQ_FABRIC_VERSION_SOURCE}"
+    DEPENDS
+        "${_moq_fabric_version_request}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteVersion.cmake"
+    VERBATIM
+)
+set_source_files_properties("${MOQ_FABRIC_VERSION_SOURCE}" PROPERTIES GENERATED TRUE)
+target_sources(moq-fabric PRIVATE "${MOQ_FABRIC_VERSION_SOURCE}")
 
 target_include_directories(moq-fabric
     PUBLIC
