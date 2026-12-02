@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.16)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 # Official major.minor.bug. `make release` increments the bug number and tags vMajor.Minor.Bug.
-# A build that is not `make release` embeds dev-<git commit> instead of this value.
+# A checkout of that tag embeds this value. Every other commit embeds dev-<git commit>.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MOQ_FABRIC_OFFICIAL_VERSION)
 string(STRIP "${MOQ_FABRIC_OFFICIAL_VERSION}" MOQ_FABRIC_OFFICIAL_VERSION)
 if(NOT MOQ_FABRIC_OFFICIAL_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
@@ -133,12 +133,31 @@ add_library(moq-fabric STATIC
 )
 add_library(moq::fabric ALIAS moq-fabric)
 
-# `make release` exports MOQ_FABRIC_RELEASE=1. Every other configure embeds dev-<commit>.
+# `make release` exports MOQ_FABRIC_RELEASE=1 before the tag exists.
+# A commit that carries the tag v<VERSION> also embeds the official version, including when a
+# parent project such as LAPS configures this tree. Every other commit embeds dev-<commit>.
 # `make build` configures on every run, so the hash tracks HEAD. The request file is
 # rewritten only when the string changes, and that file is the source of the generated unit.
+set(MOQ_FABRIC_VERSION_STRING "")
 if("$ENV{MOQ_FABRIC_RELEASE}" STREQUAL "1")
     set(MOQ_FABRIC_VERSION_STRING "${MOQ_FABRIC_OFFICIAL_VERSION}")
 else()
+    execute_process(
+        COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" tag --points-at HEAD
+        OUTPUT_VARIABLE _moq_fabric_git_tags
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _moq_fabric_git_tag_result
+        ERROR_QUIET
+    )
+    if(_moq_fabric_git_tag_result EQUAL 0)
+        string(REPLACE "\n" ";" _moq_fabric_git_tags "${_moq_fabric_git_tags}")
+        if("v${MOQ_FABRIC_OFFICIAL_VERSION}" IN_LIST _moq_fabric_git_tags)
+            set(MOQ_FABRIC_VERSION_STRING "${MOQ_FABRIC_OFFICIAL_VERSION}")
+        endif()
+    endif()
+endif()
+
+if(NOT MOQ_FABRIC_VERSION_STRING)
     execute_process(
         COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
         OUTPUT_VARIABLE _moq_fabric_git_hash

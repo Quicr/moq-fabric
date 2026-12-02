@@ -4,7 +4,7 @@
 
 namespace moq::fabric {
 
-    /// Official major.minor.bug when built by `make release`, otherwise dev-<git commit>.
+    /// Official major.minor.bug when built by `make release` or from tag v<VERSION>. Otherwise dev-<git commit>.
     const char* LibraryVersion();
 
 } // namespace moq::fabric
