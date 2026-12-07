@@ -178,6 +178,8 @@ namespace moq::fabric {
 
         void SendConnect();
         void SendConnectOk() const;
+        /// Close the connection on a later turn of its loop.
+        void Reject();
         SubscribeNodeSetId NextSnsId();
         void SendControl(std::vector<uint8_t> msg) const;
         void ProcessControlMessage();

@@ -558,6 +558,21 @@ namespace moq::fabric {
         SendControl(connect_resp.Serialize());
     }
 
+    void PeerSession::Reject()
+    {
+        controL_msg_buffer_.clear();
+
+        // Close() releases the connection, which picoquic uses until the stream callback returns.
+        // Close() also detaches the picoquic callback. This task reports the close in its place.
+        Defer([self = shared_from_this(), connection = connection_] {
+            if (self->connection_ != connection || !self->IsUsable()) {
+                return;
+            }
+            connection->Close();
+            self->OnTransportClosed();
+        });
+    }
+
     void PeerSession::ProcessControlMessage()
     try {
         if (controL_msg_buffer_.size() >= kCommonHeadersSize) {
@@ -622,9 +637,11 @@ namespace moq::fabric {
                             }
                             manager_.ForwardingBaseSyncPeer(*this);
                         } else {
-                            SPDLOG_LOGGER_DEBUG(config_.logger,
-                                                "Connect error response from error: {}",
-                                                static_cast<int>(connect_resp.error));
+                            SPDLOG_LOGGER_WARN(config_.logger,
+                                               "Connect error response from error: {}",
+                                               static_cast<int>(connect_resp.error));
+                            Reject();
+                            return;
                         }
                         break;
                     }

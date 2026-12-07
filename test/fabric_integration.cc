@@ -11,6 +11,9 @@
 
 #include <moq/fabric/peer_manager.h>
 
+#include "fabric/messages/connect_response.h"
+#include "fabric/quic_transport.h"
+
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
@@ -503,6 +506,28 @@ namespace {
             return SubscribeTracks(contact) >= 1 && Publishes(contact) >= 1;
         }
 
+        bool HasIdentifiedPeer(const std::string& contact)
+        {
+            for (const auto& peer : node_->Peers()) {
+                if (peer.identified && peer.contact == contact) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool WaitIdentifiedPeer(const std::string& contact, std::chrono::milliseconds timeout)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (HasIdentifiedPeer(contact)) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return HasIdentifiedPeer(contact);
+        }
+
         bool WaitBytes(std::uint64_t track_hash, std::string_view text, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
@@ -658,6 +683,118 @@ namespace {
         CHECK(left.SawSubscribe(left_hash));
         CHECK(right.SawSubscribe(right_hash));
     }
+
+    NodeInfo RawNodeInfo(const std::string& contact)
+    {
+        NodeInfo info;
+        info.id = std::hash<std::string>{}(contact);
+        info.contact = contact;
+        return info;
+    }
+
+    std::vector<uint8_t> ConnectOkBytes(const std::string& contact)
+    {
+        ConnectResponse response;
+        response.error = ProtocolError::kNoError;
+        response.node_info = RawNodeInfo(contact);
+        return response.Serialize();
+    }
+
+    std::vector<uint8_t> ConnectErrorBytes()
+    {
+        ConnectResponse response;
+        response.error = ProtocolError::kConnectError;
+        return response.Serialize();
+    }
+
+    // Records what a raw QUIC peer receives and when its connection closes.
+    class RawControl
+    {
+      public:
+        QuicConnection::Handlers Handlers(std::function<void(std::uint64_t stream_id)> on_first_message)
+        {
+            QuicConnection::Handlers handlers;
+            handlers.on_stream = [this, on_first_message](uint64_t stream_id, bool, std::vector<uint8_t> data, bool) {
+                bool first = false;
+                {
+                    std::lock_guard lock(mu_);
+                    received_.insert(received_.end(), data.begin(), data.end());
+                    if (!answered_ && received_.size() >= kCommonHeadersSize) {
+                        const auto length = ValueOf<uint32_t>({ received_.begin() + 3, received_.begin() + 7 });
+                        first = answered_ = received_.size() >= kCommonHeadersSize + length;
+                    }
+                }
+                if (first && on_first_message) {
+                    on_first_message(stream_id);
+                }
+                cv_.notify_all();
+            };
+            handlers.on_closed = [this] {
+                {
+                    std::lock_guard lock(mu_);
+                    closed_ = true;
+                }
+                cv_.notify_all();
+            };
+            return handlers;
+        }
+
+        bool WaitClosed(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(mu_);
+            return cv_.wait_for(lock, timeout, [&] { return closed_; });
+        }
+
+      private:
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::vector<uint8_t> received_;
+        bool answered_{ false };
+        bool closed_{ false };
+    };
+
+    class RawListener
+    {
+      public:
+        RawListener(const TestIdentity& identity, std::vector<uint8_t> response)
+          : port_(EphemeralPort())
+        {
+            endpoint_ = QuicEndpoint::Listen(
+              identity.cert(), identity.key(), port_, [this, response](const std::shared_ptr<QuicConnection>& conn) {
+                  {
+                      std::lock_guard lock(mu_);
+                      connections_.push_back(conn);
+                  }
+                  std::weak_ptr<QuicConnection> weak = conn;
+                  conn->SetHandlers(control.Handlers([weak, response](std::uint64_t stream_id) {
+                      if (const auto locked = weak.lock()) {
+                          locked->Send(stream_id, response, false);
+                      }
+                  }));
+              });
+        }
+
+        ~RawListener()
+        {
+            {
+                std::lock_guard lock(mu_);
+                for (const auto& conn : connections_) {
+                    conn->SetHandlers({});
+                }
+            }
+            endpoint_->Shutdown();
+        }
+
+        uint16_t port() const { return port_; }
+
+        RawControl control;
+
+      private:
+        uint16_t port_;
+        std::mutex mu_;
+        std::vector<std::shared_ptr<QuicConnection>> connections_;
+        std::shared_ptr<QuicEndpoint> endpoint_;
+    };
 
 } // namespace
 
@@ -927,4 +1064,16 @@ TEST_CASE("Restarting the edge peer resumes both publishes")
                     "left subgroup did not resume after the peer restarted");
     REQUIRE_MESSAGE(left.WaitBytes(right_hash, "right-restored", kWait),
                     "right subgroup did not resume after the peer restarted");
+}
+
+TEST_CASE("A relay drops a peer that answers CONNECT with an error")
+{
+    const TestIdentity identity;
+    RawListener accepting(identity, ConnectOkBytes("raw-ok"));
+    RawListener refusing(identity, ConnectErrorBytes());
+    Relay dialer(
+      "edge-b", NodeType::kEdge, { { "127.0.0.1", accepting.port() }, { "127.0.0.1", refusing.port() } }, identity);
+
+    CHECK(dialer.WaitIdentifiedPeer("raw-ok", kWait));
+    CHECK(refusing.control.WaitClosed(kWait));
 }
