@@ -59,16 +59,35 @@ namespace moq::fabric {
 
     QuicConnection::Handlers PeerSession::Handlers()
     {
-        auto self = shared_from_this();
+        // The session owns the connection, so the connection's handlers hold only a weak reference back to the
+        // session. A strong capture would form a cycle that keeps both alive until Disconnect() clears the
+        // handlers, which leaks any session that is dropped without an explicit Disconnect().
+        std::weak_ptr<PeerSession> weak = weak_from_this();
         QuicConnection::Handlers handlers;
-        handlers.on_ready = [self] { self->OnReady(); };
-        handlers.on_closed = [self] { self->OnTransportClosed(); };
-        handlers.on_stream = [self](uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin) {
-            self->OnStream(stream_id, bidirectional, std::move(data), fin);
+        handlers.on_ready = [weak] {
+            if (auto self = weak.lock()) {
+                self->OnReady();
+            }
         };
-        handlers.on_datagram = [self](std::vector<uint8_t> data) { self->OnDatagram(std::move(data)); };
-        handlers.on_stream_closed = [self](uint64_t stream_id, StreamClose how) {
-            self->OnStreamClosed(stream_id, how);
+        handlers.on_closed = [weak] {
+            if (auto self = weak.lock()) {
+                self->OnTransportClosed();
+            }
+        };
+        handlers.on_stream = [weak](uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin) {
+            if (auto self = weak.lock()) {
+                self->OnStream(stream_id, bidirectional, std::move(data), fin);
+            }
+        };
+        handlers.on_datagram = [weak](std::vector<uint8_t> data) {
+            if (auto self = weak.lock()) {
+                self->OnDatagram(std::move(data));
+            }
+        };
+        handlers.on_stream_closed = [weak](uint64_t stream_id, StreamClose how) {
+            if (auto self = weak.lock()) {
+                self->OnStreamClosed(stream_id, how);
+            }
         };
         return handlers;
     }
