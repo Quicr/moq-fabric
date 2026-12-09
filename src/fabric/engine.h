@@ -5,6 +5,7 @@
 #include <moq/fabric/types.h>
 
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -177,6 +178,34 @@ namespace moq::fabric {
                                  NodeIdValueType except_node);
         void ReleaseDrainedClient(TrackKey track, PeerSessionId session_id);
         void ReleaseDrainedPeerEgress(PeerSessionId ingress_id, SubscribeNodeSetId sns, PeerSessionId egress_id);
+
+        /// One egress stream, with the bytes and the close that arrived while it was opening.
+        struct EgressStream
+        {
+            std::shared_ptr<QuicStream> stream;
+            std::vector<std::shared_ptr<std::vector<uint8_t>>> pending;
+            bool close{ false };
+            bool reset{ false };
+        };
+
+        /**
+         * @brief Open a stream and record it in the forwarding entry that `entry` returns
+         *
+         * @details Caller is on the session's connection thread and does not hold the forwarding lock.
+         *      `entry` runs under that lock. The stream is null when the open failed or `entry` returned null.
+         */
+        EgressStream OpenEgressStream(PeerSession& session,
+                                      uint8_t priority,
+                                      ForwardingBase::StreamKey key,
+                                      const std::function<ForwardingBase::FibEntry*()>& entry);
+
+        /// Send `data`, then the bytes queued during the open, then the close recorded during it.
+        static void WriteEgressStream(PeerSession& session,
+                                      uint8_t priority,
+                                      uint32_t ttl,
+                                      const SendFlags& eflags,
+                                      EgressStream& egress,
+                                      std::shared_ptr<std::vector<uint8_t>> data);
 
         static void CloseFibStreams(ForwardingBase::FibEntry& entry);
         /// Tell the delegate that streams delivered from a purged session will not close on their own.
