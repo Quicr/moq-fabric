@@ -46,7 +46,14 @@ These behaviors are outside the current library:
 
 ## Transport
 
-QUIC connections use the ALPN `moq-fabric`. Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
+QUIC connections use the ALPN `moq-fabric-01`. The number is the protocol version. Each change to the wire format takes the next number. The QUIC handshake fails with the TLS alert `no_application_protocol` when the dialer and the acceptor run different versions. The dialer logs a warning.
+
+| ALPN | Change |
+| --- | --- |
+| `moq-fabric` | Releases through 0.1.3 |
+| `moq-fabric-01` | Adds the scope ID to `SUBSCRIBE_INFO`, `ANNOUNCE_INFO`, and the data headers |
+
+Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
 
 The dialing node opens one bidirectional stream at priority 0 and sends `CONNECT` on it. The accepting node treats that bidirectional stream as the control stream and answers with `CONNECT_RESPONSE`. Later control messages use the same stream. An inbound bidirectional stream replaces the control stream the session will write.
 
@@ -231,7 +238,7 @@ COMMON_CONTROL_HEADER {
 }
 ```
 
-The version byte is read and is not checked.
+The version byte stays 1 and is not checked. The ALPN carries the protocol version. See [Transport](#transport).
 
 | Type | Name |
 | --- | --- |
@@ -422,7 +429,7 @@ Later objects on that stream are payload bytes only.
 sequenceDiagram
     participant A as Dialer
     participant B as Acceptor
-    A->>B: QUIC handshake, ALPN moq-fabric
+    A->>B: QUIC handshake, ALPN moq-fabric-01
     A->>B: Open bidirectional stream
     A->>B: CONNECT(mode=Both, node=A, path=[])
     B->>A: CONNECT_RESPONSE(code=0, node=B, path=[])

@@ -117,7 +117,7 @@ struct Config {
 | `kEdge` | 1 | Relay that also has clients. |
 | `kStub` | 2 | Stub edge. |
 
-QUIC connections use the ALPN `moq-fabric`. The transport does not configure a trust anchor, so the peer certificate is not validated. Relays with different certificates can still connect. Each node still presents the certificate loaded from `tls_cert_filename`.
+QUIC connections use the ALPN `moq-fabric-NN`, where NN is the protocol version. Relays on different versions do not connect. See [Transport](relay-protocol.md#transport). The transport does not configure a trust anchor, so the peer certificate is not validated. Relays with different certificates can still connect. Each node still presents the certificate loaded from `tls_cert_filename`.
 
 ```cpp
 moq::fabric::Config config;

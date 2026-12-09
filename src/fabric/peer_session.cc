@@ -62,7 +62,15 @@ namespace moq::fabric {
         auto self = shared_from_this();
         QuicConnection::Handlers handlers;
         handlers.on_ready = [self] { self->OnReady(); };
-        handlers.on_closed = [self] { self->OnTransportClosed(); };
+        handlers.on_closed = [self](uint64_t peer_error) {
+            if (peer_error == kAlpnMismatch) {
+                SPDLOG_LOGGER_WARN(self->config_.logger,
+                                   "Peer conn_id {} speaks another protocol version than {}",
+                                   self->GetSessionId(),
+                                   kAlpn);
+            }
+            self->OnTransportClosed();
+        };
         handlers.on_stream = [self](uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin) {
             self->OnStream(stream_id, bidirectional, std::move(data), fin);
         };
@@ -579,7 +587,6 @@ namespace moq::fabric {
             auto bytes = std::span<uint8_t>{ cursor_it, cursor_it + kCommonHeadersSize };
             cursor_it += kCommonHeadersSize;
 
-            // TODO(tievens): Implement version checking and error handling
             auto version = bytes.front();
             auto type = ValueOf<uint16_t>({ bytes.begin() + 1, bytes.begin() + 3 });
             auto data_len = ValueOf<uint32_t>({ bytes.begin() + 3, bytes.begin() + 7 });

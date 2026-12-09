@@ -19,7 +19,6 @@ picoquic_init_transport_parameters(picoquic_tp_t* tp);
 
 namespace moq::fabric {
     namespace {
-        constexpr char kAlpn[] = "moq-fabric";
         // Longer than the integration tests wait for a fallback subgroup. A quiet
         // Windows socket must not idle the via out before that send is drained.
         constexpr uint64_t kIdleTimeoutMs = 20000;
@@ -334,10 +333,11 @@ namespace moq::fabric {
                 if (!closed_notified_) {
                     closed_notified_ = true;
                     closing_ = true;
+                    const auto peer_error = picoquic_get_remote_error(cnx_);
                     cnx_ = nullptr;
                     auto self = shared_from_this();
                     if (handlers.on_closed) {
-                        handlers.on_closed();
+                        handlers.on_closed(peer_error);
                     }
                     endpoint_->Release(id_);
                     (void)self;
@@ -353,7 +353,8 @@ namespace moq::fabric {
                                std::string key_file,
                                uint16_t port,
                                bool server,
-                               AcceptFn on_accept)
+                               AcceptFn on_accept,
+                               const std::string& alpn)
       : cert_file_(std::move(cert_file))
       , key_file_(std::move(key_file))
       , port_(port)
@@ -370,7 +371,7 @@ namespace moq::fabric {
                                 cert_file_.empty() ? nullptr : cert_file_.c_str(),
                                 key_file_.empty() ? nullptr : key_file_.c_str(),
                                 nullptr,
-                                kAlpn,
+                                alpn.c_str(),
                                 server_ ? &QuicEndpoint::ServerCallback : nullptr,
                                 server_ ? this : nullptr,
                                 nullptr,
@@ -401,10 +402,11 @@ namespace moq::fabric {
     std::shared_ptr<QuicEndpoint> QuicEndpoint::Listen(const std::string& cert_file,
                                                        const std::string& key_file,
                                                        uint16_t port,
-                                                       AcceptFn on_accept)
+                                                       AcceptFn on_accept,
+                                                       const std::string& alpn)
     {
         auto endpoint =
-          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept)));
+          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept), alpn));
         endpoint->StartThread();
         return endpoint;
     }
@@ -594,9 +596,10 @@ namespace moq::fabric {
                                                        const std::string& key_file,
                                                        const std::string& host,
                                                        uint16_t port,
-                                                       QuicConnection::Handlers handlers)
+                                                       QuicConnection::Handlers handlers,
+                                                       const std::string& alpn)
     {
-        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}));
+        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}, alpn));
         endpoint->StartThread();
 
         sockaddr_storage address{};
@@ -616,7 +619,7 @@ namespace moq::fabric {
                                                       picoquic_current_time(),
                                                       0,
                                                       sni,
-                                                      kAlpn,
+                                                      alpn.c_str(),
                                                       1);
             if (cnx == nullptr) {
                 return;
