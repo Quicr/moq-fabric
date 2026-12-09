@@ -517,44 +517,6 @@ namespace moq::fabric {
         return it->second;
     }
 
-    std::vector<std::size_t> ForwardingBase::PrefixHashNamespaceTuples(const NameSpace& name_space)
-    {
-        const auto& entries = name_space.GetHashes();
-        std::vector<std::size_t> hashes(entries.size());
-
-        uint64_t hash = 0;
-        for (std::size_t i = 0; i < hashes.size(); ++i) {
-            hash_combine(hash, entries[i]);
-            hashes[i] = hash;
-        }
-
-        return hashes;
-    }
-
-    void ForwardingBase::IndexAnnouncePrefix(const AnnounceInfo& announce_info)
-    {
-        const auto scope_id = announce_info.track.scope_id;
-        for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
-            prefix_lookup_announces_[{ scope_id, prefix_hash }].insert(announce_info.track.Key());
-        }
-    }
-
-    void ForwardingBase::UnindexAnnouncePrefix(const AnnounceInfo& announce_info)
-    {
-        const auto scope_id = announce_info.track.scope_id;
-        for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
-            const auto prefix_lookup_it = prefix_lookup_announces_.find({ scope_id, prefix_hash });
-            if (prefix_lookup_it == prefix_lookup_announces_.end()) {
-                continue;
-            }
-
-            prefix_lookup_it->second.erase(announce_info.track.Key());
-            if (prefix_lookup_it->second.empty()) {
-                prefix_lookup_announces_.erase(prefix_lookup_it);
-            }
-        }
-    }
-
     bool ForwardingBase::AddAnnounce(const AnnounceInfo& announce_info)
     {
         return StoreAnnounce(announce_info, std::nullopt);
@@ -611,12 +573,7 @@ namespace moq::fabric {
 
         auto [stored, is_new] = by_source.emplace(source_id, announce_info);
         stored->second.details.kinds = kind;
-        if (!is_new) {
-            return false;
-        }
-
-        IndexAnnouncePrefix(announce_info);
-        return true;
+        return is_new;
     }
 
     bool ForwardingBase::RemoveAnnounce(const AnnounceInfo& announce_info)
@@ -698,11 +655,10 @@ namespace moq::fabric {
 
         source->second.details.kinds = static_cast<uint8_t>(source->second.details.kinds & static_cast<uint8_t>(~kind));
         if (source->second.details.kinds != 0) {
-            // The other kind still uses this hash. Keep the prefix index.
+            // The other kind still uses this hash.
             return true;
         }
 
-        UnindexAnnouncePrefix(announce_info);
         anno_it->second.erase(source);
         if (anno_it->second.empty()) {
             announces_.erase(anno_it);
@@ -754,7 +710,6 @@ namespace moq::fabric {
                     continue;
                 }
 
-                UnindexAnnouncePrefix(source->second);
                 if (auto carriers = announce_carriers_.find(it->first); carriers != announce_carriers_.end()) {
                     carriers->second.erase(source->first);
                     if (carriers->second.empty()) {
@@ -770,44 +725,6 @@ namespace moq::fabric {
                 ++it;
             }
         }
-    }
-
-    std::set<NodeIdValueType> ForwardingBase::GetAnnounceIds(ScopeId scope_id,
-                                                             NameSpace name_space,
-                                                             std::vector<uint8_t> name,
-                                                             bool exact)
-    {
-        std::set<NodeIdValueType> announces_ids;
-        std::lock_guard _(mutex_);
-
-        // Attempt to get a full match on namespace and/or namespace + name
-        const auto th = TrackHash(name_space, name);
-        auto it = announces_.find(TrackKey{ scope_id, th.track_fullname_hash });
-        if (it != announces_.end()) {
-            for (const auto& a_info : it->second) {
-                announces_ids.emplace(a_info.first);
-            }
-        }
-
-        if (!announces_ids.empty() || exact)
-            return announces_ids;
-
-        // prefix match
-        const auto prefix_hashes = PrefixHashNamespaceTuples(name_space);
-
-        auto p_it = prefix_lookup_announces_.find({ scope_id, prefix_hashes.back() });
-        if (p_it != prefix_lookup_announces_.end()) {
-            for (const auto& track : p_it->second) {
-                auto it = announces_.find(track);
-                if (it != announces_.end()) {
-                    for (const auto& [nid, ai] : it->second) {
-                        announces_ids.emplace(nid);
-                    }
-                }
-            }
-        }
-
-        return announces_ids;
     }
 
     std::weak_ptr<PeerSession> ForwardingBase::GetBestPeerSession(NodeIdValueType node_id)
