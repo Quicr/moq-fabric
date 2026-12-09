@@ -37,4 +37,5 @@ set_target_properties(moq_fabric_test PROPERTIES
     CXX_EXTENSIONS OFF
 )
 
-doctest_discover_tests(moq_fabric_test)
+# A deadlocked network thread hangs teardown. Fail the case instead of the whole run.
+doctest_discover_tests(moq_fabric_test PROPERTIES TIMEOUT 60)
