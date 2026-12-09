@@ -847,6 +847,7 @@ namespace moq::fabric {
                                     bool ignored = false;
                                     entry->second.ConsumeOpen(step.key, ignored);
                                 }
+                                ReleaseDrainedPeerEgress(peer_session_id, data_header.sns_id, step.egress_id);
                             }
                         } else if (const auto entry = fib->second.find(step.egress_id); entry == fib->second.end()) {
                             discard = std::move(opened);
@@ -919,6 +920,8 @@ namespace moq::fabric {
                     } else {
                         step.session->FinishStream(step.stream);
                     }
+                    std::lock_guard lock(info_base_->mutex_);
+                    ReleaseDrainedPeerEgress(peer_session_id, data_header.sns_id, step.egress_id);
                 }
             });
         }
@@ -960,7 +963,7 @@ namespace moq::fabric {
                     }
                     fib_entry.streams.erase(stream_it);
                     fib_entry.opening.erase(key);
-                    if (fib_entry.drain && fib_entry.streams.empty()) {
+                    if (fib_entry.drain && fib_entry.Idle()) {
                         finished_drains.push_back(it->first);
                     }
                 } else {
@@ -1131,6 +1134,7 @@ namespace moq::fabric {
                               if (fib != info_base_->client_fib_.end()) {
                                   bool ignored = false;
                                   fib->second.ConsumeOpen(out.key, ignored);
+                                  ReleaseDrainedClient(track_full_name_hash, out.session_id);
                               }
                           } else {
                               const auto [inserted_it, inserted] = fib->second.streams.try_emplace(out.key, opened);
@@ -1202,6 +1206,8 @@ namespace moq::fabric {
                       } else {
                           out.session->FinishStream(out.stream);
                       }
+                      std::lock_guard lock(info_base_->mutex_);
+                      ReleaseDrainedClient(track_full_name_hash, out.session_id);
                   }
               });
         }
@@ -1677,7 +1683,7 @@ namespace moq::fabric {
                 if (entry.update_ref == update_ref)
                     continue;
 
-                if (!entry.streams.empty()) {
+                if (!entry.Idle()) {
                     entry.drain = true;
                     SPDLOG_LOGGER_DEBUG(LOGGER,
                                         "SNS update draining peer session: {} sns id: {} open streams: {}",
@@ -2406,7 +2412,7 @@ namespace moq::fabric {
             return;
         }
 
-        if (it->second.streams.empty()) {
+        if (it->second.Idle()) {
             const auto nodes = session->SubscribeSourceNodes(track_hash);
             info_base_->client_fib_.erase(it);
             for (const auto node : nodes) {
@@ -2518,7 +2524,7 @@ namespace moq::fabric {
                     continue;
                 }
 
-                if (stale_it->second.streams.empty()) {
+                if (stale_it->second.Idle()) {
                     sess->RemovePeerSnsSourceNode(ingress.first, ingress.second, 0);
                     fib->second.erase(stale_it);
                 } else {
@@ -2531,7 +2537,7 @@ namespace moq::fabric {
     void Engine::ReleaseDrainedClient(std::uint64_t track_hash, PeerSessionId session_id)
     {
         auto it = info_base_->client_fib_.find({ track_hash, session_id });
-        if (it == info_base_->client_fib_.end() || !it->second.drain || !it->second.streams.empty()) {
+        if (it == info_base_->client_fib_.end() || !it->second.drain || !it->second.Idle()) {
             return;
         }
 
@@ -2553,7 +2559,7 @@ namespace moq::fabric {
             return;
         }
         auto it = fib->second.find(egress_id);
-        if (it == fib->second.end() || !it->second.drain || !it->second.streams.empty()) {
+        if (it == fib->second.end() || !it->second.drain || !it->second.Idle()) {
             return;
         }
         if (const auto out = it->second.peer_session.lock()) {
@@ -2630,7 +2636,7 @@ namespace moq::fabric {
                         out_peer_sess->CloseStream(stream_it->second, flag);
                         entry.streams.erase(stream_it);
                         entry.opening.erase(stream_key);
-                        if (entry.drain && entry.streams.empty()) {
+                        if (entry.drain && entry.Idle()) {
                             finished_drains.push_back(out_peer_sess_id);
                         }
                     }
