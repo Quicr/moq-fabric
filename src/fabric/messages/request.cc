@@ -97,6 +97,59 @@ namespace moq::fabric {
         return wire::FinishMessage(std::move(data));
     }
 
+    FetchRequest::FetchRequest(std::span<const uint8_t> body)
+      : route(ReadRoute(body))
+    {
+        auto it = body.begin() + RequestRoute::kSize;
+        const auto end = body.end();
+        track.scope_id = ScopeId{ Read<uint64_t>(it, end) };
+        params.priority = Read<uint8_t>(it, end);
+        params.group_order = ReadGroupOrder(it, end);
+        params.start = ReadLocation(it, end);
+        params.end = ReadLocation(it, end);
+        wire::ReadName(it, end, track.name_space, track.name);
+    }
+
+    std::vector<uint8_t> FetchRequest::Serialize() const
+    {
+        auto data = wire::StartMessage(MsgType::kFetch);
+        AppendRoute(data, route);
+        Append(data, track.scope_id.value);
+        data.push_back(params.priority);
+        data.push_back(static_cast<uint8_t>(params.group_order));
+        AppendLocation(data, params.start);
+        AppendLocation(data, params.end);
+        wire::AppendName(data, track.name_space, track.name);
+        return wire::FinishMessage(std::move(data));
+    }
+
+    FetchOkResponse::FetchOkResponse(std::span<const uint8_t> body)
+      : route(ReadRoute(body))
+    {
+        auto it = body.begin() + RequestRoute::kSize;
+        const auto end = body.end();
+        ok.group_order = ReadGroupOrder(it, end);
+        ok.end_of_track = Read<uint8_t>(it, end) != 0;
+        ok.end = ReadLocation(it, end);
+    }
+
+    std::vector<uint8_t> FetchOkResponse::Serialize() const
+    {
+        auto data = wire::StartMessage(MsgType::kFetchOk);
+        AppendRoute(data, route);
+        data.push_back(static_cast<uint8_t>(ok.group_order));
+        data.push_back(ok.end_of_track ? 1 : 0);
+        AppendLocation(data, ok.end);
+        return wire::FinishMessage(std::move(data));
+    }
+
+    std::vector<uint8_t> FetchCancelRequest::Serialize() const
+    {
+        auto data = wire::StartMessage(MsgType::kFetchCancel);
+        AppendRoute(data, route);
+        return wire::FinishMessage(std::move(data));
+    }
+
     RequestErrorResponse::RequestErrorResponse(std::span<const uint8_t> body)
       : route(ReadRoute(body))
     {

@@ -55,6 +55,27 @@ TEST_CASE("Serialize Data Header new stream")
     CHECK_EQ(data_header.ttl, decoded.ttl);
 }
 
+TEST_CASE("Serialize Data Header fetch stream")
+{
+    DataHeader data_header;
+    data_header.type = DataType::kFetchNewStream;
+    data_header.requester_node_id = 0x1122334455667788;
+    data_header.request_id = 0x42;
+    data_header.priority = 7;
+
+    auto net_data = data_header.Serialize();
+
+    CHECK_EQ(net_data.size(), 19);
+    CHECK_EQ(net_data[0], 19);
+
+    DataHeader decoded(net_data);
+
+    CHECK_EQ(decoded.type, DataType::kFetchNewStream);
+    CHECK_EQ(decoded.requester_node_id, data_header.requester_node_id);
+    CHECK_EQ(decoded.request_id, data_header.request_id);
+    CHECK_EQ(decoded.priority, data_header.priority);
+}
+
 TEST_CASE("Serialize Data Header existing stream")
 {
     std::string test_data = "This is a test data payload";

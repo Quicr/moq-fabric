@@ -35,6 +35,10 @@ namespace moq::fabric {
                 size += sizeof(sns_id) + sizeof(track_full_name_hash) + sizeof(scope_id.value);
                 size += sizeof(priority) + sizeof(ttl);
                 break;
+
+            case DataType::kFetchNewStream:
+                size += sizeof(requester_node_id) + sizeof(request_id) + sizeof(priority);
+                break;
         }
 
         return size;
@@ -92,6 +96,22 @@ namespace moq::fabric {
                 it += 4;
                 break;
             }
+
+            case DataType::kFetchNewStream: {
+                if (header_len < sizeof(header_len) + sizeof(type) + sizeof(requester_node_id) + sizeof(request_id) +
+                                   sizeof(priority)) {
+                    return false;
+                }
+
+                requester_node_id = ValueOf<uint64_t>({ it, it + 8 });
+                it += 8;
+
+                request_id = ValueOf<uint64_t>({ it, it + 8 });
+                it += 8;
+
+                priority = *it++;
+                break;
+            }
         }
 
         return true;
@@ -146,6 +166,19 @@ namespace moq::fabric {
                 *header_len += sns_id_bytes.size() + tfn_bytes.size() + scope_bytes.size() +
                                sizeof(data_object.priority) + ttl_bytes.size();
 
+                break;
+            }
+
+            case DataType::kFetchNewStream: {
+                auto requester_bytes = BytesOf(data_object.requester_node_id);
+                data.insert(data.end(), requester_bytes.rbegin(), requester_bytes.rend());
+
+                auto request_bytes = BytesOf(data_object.request_id);
+                data.insert(data.end(), request_bytes.rbegin(), request_bytes.rend());
+
+                data.push_back(data_object.priority);
+
+                *header_len += requester_bytes.size() + request_bytes.size() + sizeof(data_object.priority);
                 break;
             }
         }

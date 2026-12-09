@@ -89,6 +89,57 @@ TEST_CASE("Request error round trip")
     CHECK_EQ(decoded.error.reason, "does not exist");
 }
 
+TEST_CASE("Fetch round trip")
+{
+    FetchRequest request;
+    request.route = kRoute;
+    request.track = FullName{ NameSpace{ "live"s, "camera"s }, { 'h', 'd' }, ScopeId{ 7 } };
+    request.params.priority = 9;
+    request.params.group_order = GroupOrder::kDescending;
+    request.params.start = Location{ 1, 2 };
+    request.params.end = Location{ 3, 4 };
+
+    const auto message = request.Serialize();
+    CheckHeader(message, MsgType::kFetch);
+
+    const FetchRequest decoded(Body(message));
+    CheckRoute(decoded.route);
+    CHECK_EQ(decoded.track.scope_id, ScopeId{ 7 });
+    CHECK_EQ(decoded.track.name_space, request.track.name_space);
+    CHECK_EQ(decoded.track.name, request.track.name);
+    CHECK_EQ(decoded.params.priority, 9);
+    CHECK(decoded.params.group_order == GroupOrder::kDescending);
+    CHECK_EQ(decoded.params.start.group, 1);
+    CHECK_EQ(decoded.params.start.object, 2);
+    CHECK_EQ(decoded.params.end.group, 3);
+    CHECK_EQ(decoded.params.end.object, 4);
+}
+
+TEST_CASE("Fetch OK and fetch cancel round trip")
+{
+    FetchOkResponse response;
+    response.route = kRoute;
+    response.ok.group_order = GroupOrder::kDescending;
+    response.ok.end_of_track = true;
+    response.ok.end = Location{ 5, 6 };
+
+    const auto message = response.Serialize();
+    CheckHeader(message, MsgType::kFetchOk);
+    const FetchOkResponse decoded(Body(message));
+    CheckRoute(decoded.route);
+    CHECK(decoded.ok.group_order == GroupOrder::kDescending);
+    CHECK(decoded.ok.end_of_track);
+    CHECK_EQ(decoded.ok.end.group, 5);
+    CHECK_EQ(decoded.ok.end.object, 6);
+
+    FetchCancelRequest cancel;
+    cancel.route = kRoute;
+    const auto cancel_message = cancel.Serialize();
+    CheckHeader(cancel_message, MsgType::kFetchCancel);
+    CHECK_EQ(cancel_message.size(), kCommonHeadersSize + RequestRoute::kSize);
+    CheckRoute(ReadRoute(Body(cancel_message)));
+}
+
 TEST_CASE("Request messages reject truncated bodies and unknown group orders")
 {
     TrackStatusRequest request;

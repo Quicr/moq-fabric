@@ -324,6 +324,11 @@ namespace {
         return { text.begin(), text.end() };
     }
 
+    std::shared_ptr<const std::vector<uint8_t>> SharedBytes(std::string_view text)
+    {
+        return std::make_shared<const std::vector<uint8_t>>(Bytes(text));
+    }
+
     bool SameTrack(const TrackName& left, const TrackName& right)
     {
         return left.scope_id == right.scope_id && left.name == right.name && left.name_space == right.name_space;
@@ -672,6 +677,83 @@ namespace {
             return app_.request_errors.at(request_id);
         }
 
+        struct ReceivedFetch
+        {
+            PeerRequest request;
+            TrackName name;
+            FetchParams params;
+        };
+
+        std::optional<ReceivedFetch> WaitPeerFetch(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            if (!app_.cv.wait_for(lock, timeout, [&] { return !app_.peer_fetches.empty(); })) {
+                return std::nullopt;
+            }
+            return app_.peer_fetches.front();
+        }
+
+        bool WaitFetchCancel(const PeerRequest& request, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] {
+                return std::find(app_.fetch_cancels.begin(), app_.fetch_cancels.end(), request) !=
+                       app_.fetch_cancels.end();
+            });
+        }
+
+        std::optional<std::pair<FetchOk, Encoding>> WaitFetchOk(std::uint64_t request_id,
+                                                                std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            if (!app_.cv.wait_for(lock, timeout, [&] { return app_.fetch_oks.contains(request_id); })) {
+                return std::nullopt;
+            }
+            return app_.fetch_oks.at(request_id);
+        }
+
+        bool WaitFetchBytes(std::uint64_t request_id, std::string_view text, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] {
+                const auto it = app_.fetch_bytes.find(request_id);
+                return it != app_.fetch_bytes.end() && it->second == text;
+            });
+        }
+
+        std::optional<bool> WaitFetchEnd(std::uint64_t request_id, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            if (!app_.cv.wait_for(lock, timeout, [&] { return app_.fetch_ends.contains(request_id); })) {
+                return std::nullopt;
+            }
+            return app_.fetch_ends.at(request_id);
+        }
+
+        std::optional<bool> FetchEnd(std::uint64_t request_id)
+        {
+            std::lock_guard lock(app_.mu);
+            const auto it = app_.fetch_ends.find(request_id);
+            if (it == app_.fetch_ends.end()) {
+                return std::nullopt;
+            }
+            return it->second;
+        }
+
+        std::string FetchBytes(std::uint64_t request_id)
+        {
+            std::lock_guard lock(app_.mu);
+            const auto it = app_.fetch_bytes.find(request_id);
+            return it == app_.fetch_bytes.end() ? std::string{} : it->second;
+        }
+
+        std::vector<std::string> FetchEvents(std::uint64_t request_id)
+        {
+            std::lock_guard lock(app_.mu);
+            const auto it = app_.fetch_events.find(request_id);
+            return it == app_.fetch_events.end() ? std::vector<std::string>{} : it->second;
+        }
+
         std::string Debug()
         {
             std::lock_guard lock(app_.mu);
@@ -709,6 +791,13 @@ namespace {
             std::vector<TrackName> status_requests;
             std::map<std::uint64_t, TrackStatusOk> status_answers;
             std::map<std::uint64_t, RequestError> request_errors;
+
+            std::vector<ReceivedFetch> peer_fetches;
+            std::vector<PeerRequest> fetch_cancels;
+            std::map<std::uint64_t, std::pair<FetchOk, Encoding>> fetch_oks;
+            std::map<std::uint64_t, std::string> fetch_bytes;
+            std::map<std::uint64_t, bool> fetch_ends;
+            std::map<std::uint64_t, std::vector<std::string>> fetch_events;
 
             bool HasTrack(const TrackName& name) const
             {
@@ -852,6 +941,55 @@ namespace {
                 {
                     std::lock_guard lock(mu);
                     request_errors[request_id] = error;
+                    fetch_events[request_id].push_back("error");
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerFetch(const PeerRequest& request, const TrackName& name, const FetchParams& params) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    peer_fetches.push_back(ReceivedFetch{ request, name, params });
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerFetchCancel(const PeerRequest& request) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    fetch_cancels.push_back(request);
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerFetchOk(std::uint64_t request_id, const FetchOk& ok, Encoding encoding) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    fetch_oks[request_id] = { ok, encoding };
+                    fetch_events[request_id].push_back("ok");
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerFetchData(std::uint64_t request_id, std::shared_ptr<const std::vector<uint8_t>> data) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    fetch_bytes[request_id] += BytesAsText(*data);
+                    fetch_events[request_id].push_back("data");
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerFetchEnd(std::uint64_t request_id, bool reset) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    fetch_ends[request_id] = reset;
+                    fetch_events[request_id].push_back("end");
                 }
                 cv.notify_all();
             }
@@ -1643,4 +1781,279 @@ TEST_CASE("A track status request stays in its scope and skips this node")
     REQUIRE(request_id.has_value());
     REQUIRE_MESSAGE(left.WaitTrackStatusOk(*request_id, kWait).has_value(), "the scoped publisher did not answer");
     CHECK_EQ(right.TrackStatusRequests(scoped), 1);
+}
+
+TEST_CASE("A fetch crosses a via and delivers the answer, the bytes, and the end")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+    CHECK_FALSE(left.node().Fetch(MakeTrack("edge-right", "other"), FetchParams{}).has_value());
+
+    FetchParams params;
+    params.priority = 5;
+    params.group_order = GroupOrder::kDescending;
+    params.start = Location{ 1, 0 };
+    params.end = Location{ 3, 1 };
+    const auto request_id = left.node().Fetch(track, params);
+    REQUIRE(request_id.has_value());
+
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+    CHECK(SameTrack(received->name, track));
+    CHECK_EQ(received->params.priority, 5);
+    CHECK(received->params.group_order == GroupOrder::kDescending);
+    CHECK_EQ(received->params.start.group, 1);
+    CHECK_EQ(received->params.end.group, 3);
+    CHECK_EQ(received->params.end.object, 1);
+
+    FetchOk ok;
+    ok.end_of_track = true;
+    ok.end = Location{ 3, 1 };
+    right.node().AcceptFetch(received->request, ok);
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("one-")));
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("two")));
+    right.node().EndFetch(received->request);
+    CHECK_FALSE(right.node().SendFetchData(received->request, SharedBytes("late")));
+
+    const auto end = left.WaitFetchEnd(*request_id, kWait);
+    REQUIRE_MESSAGE(end.has_value(), "left did not see the fetch stream end");
+    CHECK_FALSE(*end);
+    CHECK_EQ(left.FetchBytes(*request_id), "one-two");
+
+    const auto answer = left.WaitFetchOk(*request_id, kWait);
+    REQUIRE_MESSAGE(answer.has_value(), "left did not receive FETCH_OK");
+    CHECK(answer->first.end_of_track);
+    CHECK_EQ(answer->first.end.group, 3);
+    CHECK_EQ(answer->first.end.object, 1);
+    CHECK(answer->second == Encoding::kMoqt18);
+}
+
+TEST_CASE("A FETCH_OK can arrive after the fetch stream ends")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("cached")));
+    right.node().EndFetch(received->request);
+    const auto end = left.WaitFetchEnd(*request_id, kWait);
+    REQUIRE_MESSAGE(end.has_value(), "left did not see the fetch stream end");
+    CHECK_FALSE(*end);
+    CHECK_EQ(left.FetchBytes(*request_id), "cached");
+
+    FetchOk ok;
+    ok.end = Location{ 9, 4 };
+    right.node().AcceptFetch(received->request, ok);
+    const auto answer = left.WaitFetchOk(*request_id, kWait);
+    REQUIRE_MESSAGE(answer.has_value(), "left did not receive the late FETCH_OK");
+    CHECK_EQ(answer->first.end.group, 9);
+
+    const auto events = left.FetchEvents(*request_id);
+    REQUIRE_GE(events.size(), 3);
+    CHECK_EQ(events[events.size() - 2], "end");
+    CHECK_EQ(events.back(), "ok");
+}
+
+TEST_CASE("An empty fetch ends without data")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    right.node().AcceptFetch(received->request, FetchOk{});
+    right.node().EndFetch(received->request);
+
+    const auto end = left.WaitFetchEnd(*request_id, kWait);
+    REQUIRE_MESSAGE(end.has_value(), "left did not see the empty fetch end");
+    CHECK_FALSE(*end);
+    CHECK(left.WaitFetchOk(*request_id, kWait).has_value());
+    CHECK(left.FetchBytes(*request_id).empty());
+}
+
+TEST_CASE("A publisher error after fetch data reaches the requester with its code")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("partial")));
+    REQUIRE_MESSAGE(left.WaitFetchBytes(*request_id, "partial", kWait), "left did not receive the first bytes");
+    right.node().RejectRequest(received->request, RequestError{ 0x10, "gone" });
+    CHECK_FALSE(right.node().SendFetchData(received->request, SharedBytes("more")));
+
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "left did not receive the error");
+    CHECK_EQ(error->code, 0x10);
+    CHECK_EQ(error->reason, "gone");
+
+    // The reset and the error travel on different streams. An end may come first, but the error is last.
+    CHECK_EQ(left.FetchEvents(*request_id).back(), "error");
+    if (const auto end = left.FetchEnd(*request_id)) {
+        CHECK(*end);
+    }
+}
+
+TEST_CASE("Cancelling a fetch tells the publisher")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("partial")));
+    REQUIRE_MESSAGE(left.WaitFetchBytes(*request_id, "partial", kWait), "left did not receive the first bytes");
+    left.node().CancelFetch(*request_id);
+
+    REQUIRE_MESSAGE(right.WaitFetchCancel(received->request, kWait), "right did not see the cancel");
+    CHECK_FALSE(right.node().SendFetchData(received->request, SharedBytes("more")));
+}
+
+TEST_CASE("A fetch without an answer times out and cancels the publisher")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity, 500);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "the fetch did not time out");
+    CHECK_EQ(error->code, kRequestTimeout);
+    CHECK_MESSAGE(right.WaitFetchCancel(received->request, kWait), "right did not see the cancel");
+}
+
+TEST_CASE("Dropping the via mid-fetch ends the fetch at both ends")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    auto via = std::make_unique<Relay>("via-mid",
+                                       NodeType::kVia,
+                                       std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } },
+                                       identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via->port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("partial")));
+    REQUIRE_MESSAGE(left.WaitFetchBytes(*request_id, "partial", kWait), "left did not receive the first bytes");
+    via.reset();
+
+    const auto end = left.WaitFetchEnd(*request_id, kWait);
+    REQUIRE_MESSAGE(end.has_value(), "left did not see the fetch end");
+    CHECK(*end);
+    CHECK_MESSAGE(right.WaitFetchCancel(received->request, kWait), "right did not see the cancel");
+}
+
+TEST_CASE("Losing the session after a fetch stream ends does not end the fetch again")
+{
+    const TestIdentity identity;
+
+    Relay right("edge-right", NodeType::kEdge, {}, identity);
+    Relay left("edge-left", NodeType::kEdge, { { "127.0.0.1", right.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    CHECK(right.node().SendFetchData(received->request, SharedBytes("cached")));
+    right.node().EndFetch(received->request);
+    REQUIRE_MESSAGE(left.WaitFetchEnd(*request_id, kWait).has_value(), "left did not see the fetch stream end");
+
+    const auto restarted = left.Restart("127.0.0.1", right.port());
+    REQUIRE_MESSAGE(restarted.ok, restarted.message);
+
+    const auto events = left.FetchEvents(*request_id);
+    CHECK_EQ(std::count(events.begin(), events.end(), "end"), 1);
+    CHECK(left.FetchEnd(*request_id) == std::optional<bool>{ false });
+}
+
+TEST_CASE("An answered fetch whose stream does not start times out")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity, 500);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().Fetch(track, FetchParams{});
+    REQUIRE(request_id.has_value());
+    const auto received = right.WaitPeerFetch(kWait);
+    REQUIRE_MESSAGE(received.has_value(), "right did not receive the fetch");
+
+    right.node().AcceptFetch(received->request, FetchOk{});
+    REQUIRE_MESSAGE(left.WaitFetchOk(*request_id, kWait).has_value(), "left did not receive FETCH_OK");
+
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "the fetch without a stream did not time out");
+    CHECK_EQ(error->code, kRequestTimeout);
 }

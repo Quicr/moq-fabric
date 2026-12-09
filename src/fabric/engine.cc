@@ -2524,6 +2524,8 @@ namespace moq::fabric {
 
     void Engine::ClosePurgedStreams(PeerSessionId session_id, const ForwardingBase::SessionPurge& purged)
     {
+        PurgeFetches(session_id);
+
         if (purged.streams.empty()) {
             return;
         }
