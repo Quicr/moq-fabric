@@ -28,6 +28,7 @@ add_executable(moq_fabric_test
     fabric_info_base.cc
     fabric_integration.cc
     fabric_name.cc
+    fabric_delegate.cc
 )
 target_include_directories(moq_fabric_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(moq_fabric_test PRIVATE moq-fabric doctest::doctest OpenSSL::Crypto)

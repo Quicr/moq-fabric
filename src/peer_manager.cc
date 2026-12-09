@@ -57,14 +57,24 @@ namespace moq::fabric {
         impl_->engine.UpdateSubscribe(name, params);
     }
 
+    void PeerManager::Unsubscribe(ScopeId scope_id, std::uint64_t track_hash)
+    {
+        impl_->engine.Unsubscribe(TrackKey{ scope_id, track_hash });
+    }
+
     void PeerManager::Unsubscribe(std::uint64_t track_hash)
     {
-        impl_->engine.Unsubscribe(TrackKey{ ScopeId{}, track_hash });
+        Unsubscribe(ScopeId{}, track_hash);
+    }
+
+    bool PeerManager::HasSubscribers(ScopeId scope_id, std::uint64_t track_hash) const
+    {
+        return impl_->engine.HasSubscribers(TrackKey{ scope_id, track_hash });
     }
 
     bool PeerManager::HasSubscribers(std::uint64_t track_hash) const
     {
-        return impl_->engine.HasSubscribers(TrackKey{ ScopeId{}, track_hash });
+        return HasSubscribers(ScopeId{}, track_hash);
     }
 
     std::vector<PeerSnapshot> PeerManager::Peers()
@@ -99,7 +109,8 @@ namespace moq::fabric {
         return impl_->engine.SetPeerMetric(host, port, metric);
     }
 
-    void PeerManager::SendData(std::uint64_t track_hash,
+    void PeerManager::SendData(ScopeId scope_id,
+                               std::uint64_t track_hash,
                                uint8_t priority,
                                uint32_t ttl_ms,
                                DataType type,
@@ -108,12 +119,32 @@ namespace moq::fabric {
                                std::shared_ptr<const std::vector<uint8_t>> data)
     {
         impl_->engine.SendData(
-          TrackKey{ ScopeId{}, track_hash }, priority, ttl_ms, type, group_id, subgroup_id, std::move(data));
+          TrackKey{ scope_id, track_hash }, priority, ttl_ms, type, group_id, subgroup_id, std::move(data));
+    }
+
+    void PeerManager::EndSubgroup(ScopeId scope_id,
+                                  std::uint64_t track_hash,
+                                  uint64_t group_id,
+                                  uint64_t subgroup_id,
+                                  bool reset)
+    {
+        impl_->engine.EndSubgroup(TrackKey{ scope_id, track_hash }, group_id, subgroup_id, reset);
+    }
+
+    void PeerManager::SendData(std::uint64_t track_hash,
+                               uint8_t priority,
+                               uint32_t ttl_ms,
+                               DataType type,
+                               uint64_t group_id,
+                               uint64_t subgroup_id,
+                               std::shared_ptr<const std::vector<uint8_t>> data)
+    {
+        SendData(ScopeId{}, track_hash, priority, ttl_ms, type, group_id, subgroup_id, std::move(data));
     }
 
     void PeerManager::EndSubgroup(std::uint64_t track_hash, uint64_t group_id, uint64_t subgroup_id, bool reset)
     {
-        impl_->engine.EndSubgroup(TrackKey{ ScopeId{}, track_hash }, group_id, subgroup_id, reset);
+        EndSubgroup(ScopeId{}, track_hash, group_id, subgroup_id, reset);
     }
 
     std::uint64_t PeerManager::HashTrack(const TrackName& name)

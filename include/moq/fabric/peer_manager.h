@@ -48,9 +48,15 @@ namespace moq::fabric {
 
         void Subscribe(const TrackName& name, const SubscribeParams& params);
         void UpdateSubscribe(const TrackName& name, const SubscribeParams& params);
+        void Unsubscribe(ScopeId scope_id, std::uint64_t track_hash);
+        /// Scope 0.
         void Unsubscribe(std::uint64_t track_hash);
 
-        /// Full track-name hash used on the wire and by SendData, Unsubscribe, and HasSubscribers.
+        /**
+         * @brief Full track-name hash used on the wire and by SendData, Unsubscribe, and HasSubscribers
+         *
+         * @details The hash does not include `name.scope_id`. A track is the pair of scope and hash.
+         */
         static std::uint64_t HashTrack(const TrackName& name);
 
         /// Accepted peers and peers this node dialed, with the latest smoothed RTT.
@@ -90,13 +96,26 @@ namespace moq::fabric {
         PeerAdminResult RestartPeer(const std::string& host, std::uint16_t port);
 
         /// True when at least one peer still wants objects for this track.
+        bool HasSubscribers(ScopeId scope_id, std::uint64_t track_hash) const;
+        /// Scope 0.
         bool HasSubscribers(std::uint64_t track_hash) const;
 
         /**
          * @brief Send one object to every peer subscribed to the track
          *
+         * @param scope_id    Scope of the track
          * @param track_hash  Full track name hash. The same value passed to Subscribe callbacks.
          */
+        void SendData(ScopeId scope_id,
+                      std::uint64_t track_hash,
+                      uint8_t priority,
+                      uint32_t ttl_ms,
+                      DataType type,
+                      uint64_t group_id,
+                      uint64_t subgroup_id,
+                      std::shared_ptr<const std::vector<uint8_t>> data);
+
+        /// Scope 0.
         void SendData(std::uint64_t track_hash,
                       uint8_t priority,
                       uint32_t ttl_ms,
@@ -110,7 +129,17 @@ namespace moq::fabric {
          *
          * @param reset  True closes the stream with a reset. False finishes it after queued bytes.
          */
+        void EndSubgroup(ScopeId scope_id,
+                         std::uint64_t track_hash,
+                         uint64_t group_id,
+                         uint64_t subgroup_id,
+                         bool reset = false);
+
+        /// Scope 0.
         void EndSubgroup(std::uint64_t track_hash, uint64_t group_id, uint64_t subgroup_id, bool reset = false);
+
+        /// Four integers would bind to the scope 0 form with every argument shifted. Pass the scope as ScopeId.
+        void EndSubgroup(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) = delete;
 
       private:
         struct Impl;

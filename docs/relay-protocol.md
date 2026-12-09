@@ -115,6 +115,8 @@ After a source node leaves the node table, subscribe sequences for that source a
 
 A name is an ordered list of namespace tuples, then a track name. The bytes are opaque. A namespace announcement leaves the track name empty.
 
+Every name belongs to one scope. The scope ID is a 64-bit value that names one MOQT scope, a domain in which track names are unique. A track is identified by the pair of scope ID and full-name hash. The hashes below do not include the scope. The scope ID travels next to the hash in announcements, subscribes, and objects. A relay matches them only inside the same scope.
+
 Hashes are CityHash64, the same function LAPS uses with libquicr.
 
 | Hash | Input |
@@ -128,13 +130,13 @@ Hashes are CityHash64, the same function LAPS uses with libquicr.
 
 `PeerManager::HashTrack` returns the full-name hash. Object headers, subscribes, and the application API use that value.
 
-Two namespaces share a prefix when every tuple hash of the shorter one equals the tuple hash at the same index in the longer one. Order matters. A local announcement reports each stored remote subscribe that shares a prefix, in either direction, through `Delegate::OnPeerSubscribe`.
+Two namespaces share a prefix when they are in the same scope and every tuple hash of the shorter one equals the tuple hash at the same index in the longer one. Order matters. A local announcement reports each stored remote subscribe that shares a prefix, in either direction, through `Delegate::OnPeerSubscribe`.
 
 ## Announcements
 
 An announcement advertises one track or one namespace. The originating node sets `source_node_id` to itself. Bit 0 of `flags` is set for a namespace and clear for a track. `encoding` is the publisher's MoQT draft: 16, 18, 22, or 23. A source keeps the first encoding stored for that name. An empty track name has the same hash as its namespace, and both announcements are delivered.
 
-There is no sequence number. A receiver stores the announcement by full-name hash and source. The same pair is not forwarded again. A withdraw removes that pair. A withdraw for a pair that is not stored is not forwarded.
+There is no sequence number. A receiver stores the announcement by scope, full-name hash, and source. The same pair is not forwarded again. A withdraw removes that pair. A withdraw for a pair that is not stored is not forwarded.
 
 The announcement carries the namespace bytes and the name bytes, so the next relay can rebuild the name and the hashes. The full-name hash on the wire is the hash the origin computed.
 
@@ -149,6 +151,7 @@ A subscribe names one track and the parameters used to forward it. The originati
 | `epoch` | Names the sequence counter. This library sends `0` unless a saved counter restores another epoch |
 | `seq` | Order of advertisements and withdrawals inside that epoch |
 | `source_node_id` | Node that originated the subscribe |
+| `scope_id` | Scope of the track |
 | `namespace_hash`, `name_hash`, `fullname_hash` | The three hashes above |
 | `priority` | Copied onto a new object stream as the QUIC priority |
 | `delivery_timeout` | Milliseconds. `0` leaves it unset |
@@ -202,15 +205,15 @@ An object is the application payload plus a fabric header on a datagram and on t
 
 | `DataType` | Value | Where it is sent |
 | --- | --- | --- |
-| `kDatagram` | 0 | One unreliable datagram. The header is 14 bytes |
+| `kDatagram` | 0 | One unreliable datagram. The header is 22 bytes |
 | `kExistingStream` | 1 | Bytes on a stream that already started. No header is written |
-| `kNewStream` | 2 | First bytes of a new unidirectional stream. The header is 19 bytes |
+| `kNewStream` | 2 | First bytes of a new unidirectional stream. The header is 27 bytes |
 
 `kControlSignaling`, `kFetchNewStream`, and `kFetchExistingStream` are enumerators and are not sent.
 
 `ttl` is milliseconds and is carried on a new stream. `priority` is the QUIC priority of a stream this node opens.
 
-On fan-out of a datagram or a new stream, the SNS id at byte offset 2 is replaced with the egress SNS id. The rest of the datagram, and the rest of a stream, is copied through. The local subscriber receives the payload with the fabric header removed.
+On fan-out of a datagram or a new stream, the SNS id at byte offset 2 is replaced with the egress SNS id. The rest of the datagram, and the rest of a stream, is copied through. The local subscriber receives the payload with the fabric header removed. Local delivery matches the scope and full-name hash in the header against this node's own subscribe.
 
 A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. `session_id` is the ingress peering session, and the stream id is unique only there. `OnPeerStreamClosed` follows when that stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
@@ -309,6 +312,7 @@ SUBSCRIBE_INFO {
     epoch(2),
     seq(2),
     source_node_id(8),
+    scope_id(8),
     namespace_hash(8),
     name_hash(8),
     fullname_hash(8),
@@ -345,6 +349,7 @@ ANNOUNCE_INFO {
     COMMON_CONTROL_HEADER,
 
     source_node_id(8),
+    scope_id(8),
     fullname_hash(8),
     NAME,
     flags(1),
@@ -381,20 +386,22 @@ A datagram and the start of a stream begin with `header_len`, which counts every
 
 ```text
 DATA_DATAGRAM {
-    header_len(1) = 14,
+    header_len(1) = 22,
     type(1) = 0,
     sns_id(4),
     fullname_hash(8),
+    scope_id(8),
     payload(...),
 }
 ```
 
 ```text
 DATA_NEW_STREAM {
-    header_len(1) = 19,
+    header_len(1) = 27,
     type(1) = 2,
     sns_id(4),
     fullname_hash(8),
+    scope_id(8),
     priority(1),
     ttl(4),                    // milliseconds
     payload(...),              // first object on the stream
@@ -405,8 +412,8 @@ Later objects on that stream are payload bytes only.
 
 | Data type | Header bytes |
 | --- | --- |
-| Datagram | 14 |
-| New stream | 19, once, at the start of the stream |
+| Datagram | 22 |
+| New stream | 27, once, at the start of the stream |
 | Existing stream | 0 |
 
 ## Connection establishment

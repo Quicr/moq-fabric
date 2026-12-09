@@ -52,11 +52,11 @@ namespace {
             peers_ = nullptr;
         }
 
-        void OnPeerSubscribe(const moq::fabric::TrackName&,
+        void OnPeerSubscribe(const moq::fabric::TrackName& name,
                              std::uint64_t track_hash,
                              const moq::fabric::SubscribeParams& params) override
         {
-            if (track_hash != track_hash_) {
+            if (name.scope_id != track_.scope_id || track_hash != track_hash_) {
                 return;
             }
 
@@ -77,9 +77,11 @@ namespace {
             PublishOne();
         }
 
-        void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain) override
+        void OnPeerUnsubscribe(moq::fabric::ScopeId scope_id,
+                               std::uint64_t track_hash,
+                               bool subscribers_remain) override
         {
-            if (track_hash != track_hash_ || subscribers_remain) {
+            if (scope_id != track_.scope_id || track_hash != track_hash_ || subscribers_remain) {
                 return;
             }
             {
@@ -114,8 +116,14 @@ namespace {
                 payload = std::move(bytes);
             }
 
-            peers->SendData(
-              track_hash_, priority, 1000, moq::fabric::DataType::kDatagram, group, 0, std::move(payload));
+            peers->SendData(track_.scope_id,
+                            track_hash_,
+                            priority,
+                            1000,
+                            moq::fabric::DataType::kDatagram,
+                            group,
+                            0,
+                            std::move(payload));
             logger_->info("sent datagram group {}", group);
         }
 
@@ -181,7 +189,7 @@ main(int argc, char** argv)
 
         moq::fabric::examples::CheckCertificate(options.common.cert, options.common.key);
         auto logger = moq::fabric::examples::MakeLogger(options.common.node_id);
-        const auto track = moq::fabric::examples::MakeTrack(options.name_space, options.track);
+        const auto track = moq::fabric::examples::MakeTrack(options.name_space, options.track, options.scope_id);
 
         ProducerApp app(logger, track, options.payload, std::chrono::milliseconds(options.interval_ms));
 

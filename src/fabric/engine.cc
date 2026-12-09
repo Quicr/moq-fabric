@@ -72,11 +72,12 @@ namespace moq::fabric {
             return std::filesystem::temp_directory_path() / file;
         }
 
-        TrackName ToTrackName(const NameSpace& name_space, const std::vector<uint8_t>& name)
+        TrackName ToTrackName(const TrackIdentity& track)
         {
             TrackName out;
-            out.name = name;
-            for (const auto& entry : name_space.GetEntries()) {
+            out.name = track.name;
+            out.scope_id = track.scope_id;
+            for (const auto& entry : track.name_space.GetEntries()) {
                 out.name_space.emplace_back(entry.begin(), entry.end());
             }
             return out;
@@ -92,7 +93,7 @@ namespace moq::fabric {
 
         FullName ToFullName(const TrackName& name)
         {
-            return { ToNamespace(name.name_space), name.name };
+            return { ToNamespace(name.name_space), name.name, name.scope_id };
         }
 
         ForwardingBase::StreamKey SubgroupStreamKey(uint64_t group_id, uint64_t subgroup_id)
@@ -328,7 +329,7 @@ namespace moq::fabric {
                                         subscribe_info.details.new_group_request_id.has_value()
                                           ? static_cast<std::int64_t>(*subscribe_info.details.new_group_request_id)
                                           : std::int64_t{ -1 });
-                    delegate->OnPeerSubscribe(ToTrackName(subscribe_info.track.name_space, subscribe_info.track.name),
+                    delegate->OnPeerSubscribe(ToTrackName(subscribe_info.track),
                                               subscribe_info.details.track_hash.track_fullname_hash,
                                               ToParams(subscribe_info));
                 }
@@ -411,7 +412,7 @@ namespace moq::fabric {
             if (auto* delegate = LoadDelegate()) {
                 // A leftover fib is not a subscriber. The publisher stops when no remote node
                 // still wants the track.
-                delegate->OnPeerUnsubscribe(track.fullname_hash, remote_subscribers);
+                delegate->OnPeerUnsubscribe(track.scope_id, track.fullname_hash, remote_subscribers);
             }
         }
 
@@ -503,9 +504,9 @@ namespace moq::fabric {
         }
 
         if (auto* delegate = LoadDelegate()) {
-            const auto name = ToTrackName(announce_info.track.name_space, announce_info.track.name);
+            const auto name = ToTrackName(announce_info.track);
             if (announce_info.details.flags & 1) {
-                delegate->OnPeerNamespace(name.name_space, announce_info.details.encoding, withdraw);
+                delegate->OnPeerNamespace(name.scope_id, name.name_space, announce_info.details.encoding, withdraw);
             } else {
                 delegate->OnPeerTrack(name, announce_info.details.encoding, withdraw);
             }
@@ -712,8 +713,7 @@ namespace moq::fabric {
 
                     if (out_peer_sess_id == 0) { // self; Client manager is interested
                         // TODO(tievens): Consider maintaining a client specific si map to avoid second map lookup
-                        const auto sub_it =
-                          info_base_->subscribes_.find(TrackKey{ ScopeId{}, data_header.track_full_name_hash });
+                        const auto sub_it = info_base_->subscribes_.find(data_header.Track());
                         if (sub_it == info_base_->subscribes_.end()) {
                             continue;
                         }
@@ -798,17 +798,26 @@ namespace moq::fabric {
             if (step.to_delegate) {
                 if (auto* delegate = LoadDelegate()) {
                     if (eflags.reliable) {
-                        delegate->OnPeerData(
-                          peer_session_id, step.track.fullname_hash, is_new_stream, stream_id, step.client_data);
+                        delegate->OnPeerData(peer_session_id,
+                                             step.track.scope_id,
+                                             step.track.fullname_hash,
+                                             is_new_stream,
+                                             stream_id,
+                                             step.client_data);
                     } else {
-                        delegate->OnPeerData(
-                          peer_session_id, step.track.fullname_hash, false, std::nullopt, step.client_data);
+                        delegate->OnPeerData(peer_session_id,
+                                             step.track.scope_id,
+                                             step.track.fullname_hash,
+                                             false,
+                                             std::nullopt,
+                                             step.client_data);
                     }
                     // The first object is delivered before the stream is recorded. A session that
                     // disappears in that gap has already lost its forwarding entry, so close here.
                     if (eflags.reliable && is_new_stream &&
                         !info_base_->NoteLocalStream(peer_session_id, stream_id, step.track)) {
-                        delegate->OnPeerStreamClosed(peer_session_id, step.track.fullname_hash, stream_id, true);
+                        delegate->OnPeerStreamClosed(
+                          peer_session_id, step.track.scope_id, step.track.fullname_hash, stream_id, true);
                     }
                 }
                 continue;
@@ -1005,6 +1014,7 @@ namespace moq::fabric {
             data_header.priority = priority;
             data_header.ttl = ttl;
             data_header.track_full_name_hash = track.fullname_hash;
+            data_header.scope_id = track.scope_id;
 
             auto net_data = std::make_shared<std::vector<uint8_t>>(data_header.Serialize());
             net_data->insert(net_data->end(), data->begin(), data->end());
@@ -1432,7 +1442,7 @@ namespace moq::fabric {
                             SPDLOG_LOGGER_INFO(LOGGER,
                                                "Notifying delegate of subscribe fullname: {}",
                                                sub_info.details.track_hash.track_fullname_hash);
-                            delegate->OnPeerSubscribe(ToTrackName(sub_info.track.name_space, sub_info.track.name),
+                            delegate->OnPeerSubscribe(ToTrackName(sub_info.track),
                                                       sub_info.details.track_hash.track_fullname_hash,
                                                       ToParams(sub_info));
                         }
@@ -2572,7 +2582,8 @@ namespace moq::fabric {
 
         // The QUIC connection is already gone, so these streams will not finish or reset on their own.
         for (const auto& stream : purged.streams) {
-            delegate->OnPeerStreamClosed(session_id, stream.track.fullname_hash, stream.stream_id, true);
+            delegate->OnPeerStreamClosed(
+              session_id, stream.track.scope_id, stream.track.fullname_hash, stream.stream_id, true);
         }
     }
 
@@ -2598,7 +2609,7 @@ namespace moq::fabric {
                     // Client manager
                     if (auto* delegate = LoadDelegate()) {
                         delegate->OnPeerStreamClosed(
-                          peer_session_id, track.fullname_hash, stream_id, flag == StreamClose::kReset);
+                          peer_session_id, track.scope_id, track.fullname_hash, stream_id, flag == StreamClose::kReset);
                     }
 
                     continue;

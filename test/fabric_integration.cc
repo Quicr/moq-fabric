@@ -273,12 +273,38 @@ namespace {
         return port;
     }
 
-    TrackName MakeTrack(std::string_view name_space, std::string_view track)
+    TrackName MakeTrack(std::string_view name_space, std::string_view track, std::uint64_t scope_id = 0)
     {
         TrackName name;
         name.name_space.push_back({ name_space.begin(), name_space.end() });
         name.name.assign(track.begin(), track.end());
+        name.scope_id = ScopeId{ scope_id };
         return name;
+    }
+
+    // A bare hash converts to scope 0, so single-scope tests pass the hash alone.
+    struct TrackId
+    {
+        TrackId(std::uint64_t hash)
+          : hash(hash)
+        {
+        }
+
+        TrackId(ScopeId scope, std::uint64_t hash)
+          : scope(scope)
+          , hash(hash)
+        {
+        }
+
+        ScopeId scope;
+        std::uint64_t hash{ 0 };
+
+        friend std::strong_ordering operator<=>(const TrackId&, const TrackId&) = default;
+    };
+
+    TrackId IdOf(const TrackName& name)
+    {
+        return { name.scope_id, PeerManager::HashTrack(name) };
     }
 
     std::vector<uint8_t> Bytes(std::string_view text)
@@ -288,7 +314,7 @@ namespace {
 
     bool SameTrack(const TrackName& left, const TrackName& right)
     {
-        return left.name == right.name && left.name_space == right.name_space;
+        return left.scope_id == right.scope_id && left.name == right.name && left.name_space == right.name_space;
     }
 
     std::string BytesAsText(const std::vector<uint8_t>& bytes)
@@ -347,15 +373,23 @@ namespace {
 
         uint16_t port() const { return port_; }
 
+        PeerManager& node() { return *node_; }
+
         void Publish(const TrackName& name, std::vector<uint8_t> payload)
         {
-            const auto hash = PeerManager::HashTrack(name);
             {
                 std::lock_guard lock(app_.mu);
-                app_.published[hash] = std::move(payload);
+                app_.published[IdOf(name)] = std::move(payload);
             }
             node_->Announce(name, Announcement::kTrack, Encoding::kMoqt18);
         }
+
+        void PublishNamespace(const TrackName& name)
+        {
+            node_->Announce(name, Announcement::kNamespace, Encoding::kMoqt18);
+        }
+
+        void WithdrawNamespace(const TrackName& name) { node_->Withdraw(name, Announcement::kNamespace); }
 
         void Subscribe(const TrackName& name)
         {
@@ -384,36 +418,54 @@ namespace {
             return app_.cv.wait_for(lock, timeout, [&] { return app_.HasTrack(name); });
         }
 
-        bool WaitPayload(std::uint64_t track_hash, std::chrono::milliseconds timeout)
+        bool HasNamespace(const TrackName& name)
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.HasNamespace(name);
+        }
+
+        bool WaitNamespace(const TrackName& name, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
-            return app_.cv.wait_for(lock, timeout, [&] { return app_.received.contains(track_hash); });
+            return app_.cv.wait_for(lock, timeout, [&] { return app_.HasNamespace(name); });
         }
 
-        std::vector<uint8_t> Payload(std::uint64_t track_hash)
+        bool WaitNamespaceGone(const TrackName& name, std::chrono::milliseconds timeout)
         {
-            std::lock_guard lock(app_.mu);
-            return app_.received.at(track_hash);
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] { return !app_.HasNamespace(name); });
         }
 
-        bool SawSubscribe(std::uint64_t track_hash)
+        bool WaitPayload(TrackId track, std::chrono::milliseconds timeout)
         {
-            std::lock_guard lock(app_.mu);
-            return app_.subscribes.contains(track_hash);
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] { return app_.received.contains(track); });
         }
 
-        int SubscribeCount(std::uint64_t track_hash)
+        std::vector<uint8_t> Payload(TrackId track)
         {
             std::lock_guard lock(app_.mu);
-            const auto it = app_.subscribes.find(track_hash);
+            return app_.received.at(track);
+        }
+
+        bool SawSubscribe(TrackId track)
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.subscribes.contains(track);
+        }
+
+        int SubscribeCount(TrackId track)
+        {
+            std::lock_guard lock(app_.mu);
+            const auto it = app_.subscribes.find(track);
             return it == app_.subscribes.end() ? 0 : it->second;
         }
 
-        bool WaitSubscribeCount(std::uint64_t track_hash, int minimum, std::chrono::milliseconds timeout)
+        bool WaitSubscribeCount(TrackId track, int minimum, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
             return app_.cv.wait_for(lock, timeout, [&] {
-                const auto it = app_.subscribes.find(track_hash);
+                const auto it = app_.subscribes.find(track);
                 return it != app_.subscribes.end() && it->second >= minimum;
             });
         }
@@ -438,13 +490,18 @@ namespace {
             return node_->SetPeerMetric(host, port, metric);
         }
 
-        void Send(std::uint64_t track_hash, DataType type, std::uint64_t group_id, std::vector<uint8_t> payload)
+        void Send(TrackId track, DataType type, std::uint64_t group_id, std::vector<uint8_t> payload)
         {
             auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(payload));
-            node_->SendData(track_hash, 10, 1000, type, group_id, 0, std::move(bytes));
+            node_->SendData(track.scope, track.hash, 10, 1000, type, group_id, 0, std::move(bytes));
         }
 
-        void EndGroup(std::uint64_t track_hash, std::uint64_t group_id) { node_->EndSubgroup(track_hash, group_id, 0); }
+        void EndGroup(TrackId track, std::uint64_t group_id)
+        {
+            node_->EndSubgroup(track.scope, track.hash, group_id, 0);
+        }
+
+        void Unsubscribe(TrackId track) { node_->Unsubscribe(track.scope, track.hash); }
 
         std::uint64_t SubscribeTracks(const std::string& contact)
         {
@@ -528,11 +585,11 @@ namespace {
             return HasIdentifiedPeer(contact);
         }
 
-        bool WaitBytes(std::uint64_t track_hash, std::string_view text, std::chrono::milliseconds timeout)
+        bool WaitBytes(TrackId track, std::string_view text, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
             return app_.cv.wait_for(lock, timeout, [&] {
-                const auto it = app_.history.find(track_hash);
+                const auto it = app_.history.find(track);
                 if (it == app_.history.end()) {
                     return false;
                 }
@@ -563,16 +620,27 @@ namespace {
             std::condition_variable cv;
             int peers_up{ 0 };
             int peers_down{ 0 };
-            std::map<std::uint64_t, std::vector<uint8_t>> published;
-            std::map<std::uint64_t, std::vector<uint8_t>> received;
-            std::map<std::uint64_t, std::vector<std::vector<uint8_t>>> history;
+            std::map<TrackId, std::vector<uint8_t>> published;
+            std::map<TrackId, std::vector<uint8_t>> received;
+            std::map<TrackId, std::vector<std::vector<uint8_t>>> history;
             std::vector<TrackName> tracks;
-            std::map<std::uint64_t, int> subscribes;
+            std::vector<TrackName> namespaces;
+            std::map<TrackId, int> subscribes;
 
             bool HasTrack(const TrackName& name) const
             {
                 for (const auto& track : tracks) {
                     if (SameTrack(track, name)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool HasNamespace(const TrackName& name) const
+            {
+                for (const auto& name_space : namespaces) {
+                    if (SameTrack(name_space, name)) {
                         return true;
                     }
                 }
@@ -597,14 +665,15 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerSubscribe(const TrackName&, std::uint64_t track_hash, const SubscribeParams&) override
+            void OnPeerSubscribe(const TrackName& name, std::uint64_t track_hash, const SubscribeParams&) override
             {
+                const TrackId track{ name.scope_id, track_hash };
                 std::vector<uint8_t> payload;
                 bool send = false;
                 {
                     std::lock_guard lock(mu);
-                    ++subscribes[track_hash];
-                    if (const auto it = published.find(track_hash); it != published.end()) {
+                    ++subscribes[track];
+                    if (const auto it = published.find(track); it != published.end()) {
                         payload = it->second;
                         send = true;
                     }
@@ -612,7 +681,7 @@ namespace {
 
                 if (send && peers != nullptr) {
                     auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(payload));
-                    peers->SendData(track_hash, 10, 1000, DataType::kDatagram, 1, 0, std::move(bytes));
+                    peers->SendData(track.scope, track.hash, 10, 1000, DataType::kDatagram, 1, 0, std::move(bytes));
                 }
                 cv.notify_all();
             }
@@ -630,7 +699,25 @@ namespace {
                 cv.notify_all();
             }
 
+            void OnPeerNamespace(ScopeId scope_id,
+                                 const std::vector<std::vector<uint8_t>>& name_space,
+                                 Encoding,
+                                 bool withdrawn) override
+            {
+                const TrackName name{ name_space, {}, scope_id };
+                {
+                    std::lock_guard lock(mu);
+                    if (withdrawn) {
+                        std::erase_if(namespaces, [&](const TrackName& entry) { return SameTrack(entry, name); });
+                    } else if (!HasNamespace(name)) {
+                        namespaces.push_back(name);
+                    }
+                }
+                cv.notify_all();
+            }
+
             void OnPeerData(std::uint64_t,
+                            ScopeId scope_id,
                             std::uint64_t track_hash,
                             bool,
                             std::optional<std::uint64_t>,
@@ -641,8 +728,9 @@ namespace {
                 }
                 {
                     std::lock_guard lock(mu);
-                    received[track_hash] = *data;
-                    history[track_hash].push_back(*data);
+                    const TrackId track{ scope_id, track_hash };
+                    received[track] = *data;
+                    history[track].push_back(*data);
                 }
                 cv.notify_all();
             }
@@ -795,6 +883,21 @@ namespace {
         std::vector<std::shared_ptr<QuicConnection>> connections_;
         std::shared_ptr<QuicEndpoint> endpoint_;
     };
+
+    // Four integers would bind to the scope 0 form with every argument shifted one place.
+    template<typename Peers>
+    concept EndsSubgroupWithFourIntegers =
+      requires(Peers& peers, std::uint64_t value) { peers.EndSubgroup(value, value, value, value); };
+
+    template<typename Peers>
+    concept EndsSubgroupBothWays = requires(Peers& peers, std::uint64_t value) {
+        peers.EndSubgroup(ScopeId{ value }, value, value, 0);
+        peers.EndSubgroup(value, value, value);
+        peers.EndSubgroup(value, value, value, true);
+    };
+
+    static_assert(!EndsSubgroupWithFourIntegers<PeerManager>);
+    static_assert(EndsSubgroupBothWays<PeerManager>);
 
 } // namespace
 
@@ -1064,6 +1167,127 @@ TEST_CASE("Restarting the edge peer resumes both publishes")
                     "left subgroup did not resume after the peer restarted");
     REQUIRE_MESSAGE(left.WaitBytes(right_hash, "right-restored", kWait),
                     "right subgroup did not resume after the peer restarted");
+}
+
+TEST_CASE("Scopes that publish the same name reach only their own subscribers")
+{
+    // publisher (edge) <--dial-- via (kVia) <--dial-- subscriber (edge)
+    // Scopes 1 and 2 both publish a/t on the publisher. The subscriber asks for each scope in turn.
+    const TestIdentity identity;
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", publisher.port() } }, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto track_1 = MakeTrack("a", "t", 1);
+    const auto track_2 = MakeTrack("a", "t", 2);
+    const auto id_1 = IdOf(track_1);
+    const auto id_2 = IdOf(track_2);
+    REQUIRE(id_1.hash == id_2.hash);
+
+    publisher.Publish(track_1, Bytes("scope-1-first"));
+    publisher.Publish(track_2, Bytes("scope-2-first"));
+    REQUIRE_MESSAGE(subscriber.WaitTrack(track_1, kWait), "scope 1 announcement did not arrive");
+    REQUIRE_MESSAGE(subscriber.WaitTrack(track_2, kWait), "scope 2 announcement did not arrive");
+    CHECK_FALSE(subscriber.WaitTrack(MakeTrack("a", "t", 3), std::chrono::milliseconds(0)));
+
+    subscriber.Subscribe(track_1);
+    REQUIRE_MESSAGE(subscriber.WaitPayload(id_1, kWait), "scope 1 datagram did not arrive");
+    CHECK(BytesAsText(subscriber.Payload(id_1)) == "scope-1-first");
+    CHECK(publisher.SawSubscribe(id_1));
+    CHECK_FALSE(publisher.SawSubscribe(id_2));
+    CHECK_FALSE(subscriber.WaitPayload(id_2, std::chrono::milliseconds(500)));
+
+    subscriber.Subscribe(track_2);
+    REQUIRE_MESSAGE(subscriber.WaitPayload(id_2, kWait), "scope 2 datagram did not arrive");
+    CHECK(BytesAsText(subscriber.Payload(id_2)) == "scope-2-first");
+    CHECK(BytesAsText(subscriber.Payload(id_1)) == "scope-1-first");
+
+    publisher.Send(id_1, DataType::kNewStream, 2, Bytes("scope-1-stream"));
+    publisher.Send(id_2, DataType::kNewStream, 2, Bytes("scope-2-stream"));
+    publisher.EndGroup(id_1, 2);
+    publisher.EndGroup(id_2, 2);
+    REQUIRE_MESSAGE(subscriber.WaitBytes(id_1, "scope-1-stream", kWait), "scope 1 stream did not arrive");
+    REQUIRE_MESSAGE(subscriber.WaitBytes(id_2, "scope-2-stream", kWait), "scope 2 stream did not arrive");
+    CHECK_FALSE(subscriber.WaitBytes(id_1, "scope-2", std::chrono::milliseconds(0)));
+    CHECK_FALSE(subscriber.WaitBytes(id_2, "scope-1", std::chrono::milliseconds(0)));
+
+    subscriber.Unsubscribe(id_1);
+    REQUIRE_MESSAGE(publisher.WaitSubscribeTracks("via-mid", 1, kWait), "scope 1 egress was not withdrawn");
+    publisher.Send(id_1, DataType::kDatagram, 3, Bytes("scope-1-after"));
+    publisher.Send(id_2, DataType::kDatagram, 3, Bytes("scope-2-after"));
+    REQUIRE_MESSAGE(subscriber.WaitBytes(id_2, "scope-2-after", kWait), "scope 2 stopped after scope 1 left");
+    CHECK_FALSE(subscriber.WaitBytes(id_1, "scope-1-after", std::chrono::milliseconds(500)));
+}
+
+TEST_CASE("A local announce reports only subscribes in its own scope")
+{
+    // The subscribe arrives first. Each later announce reports the stored subscribes it matches
+    // by namespace prefix, on the calling thread, before Announce returns.
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+
+    const auto id_1 = IdOf(MakeTrack("a", "t", 1));
+    subscriber.Subscribe(MakeTrack("a", "t", 1));
+    REQUIRE_MESSAGE(publisher.WaitSubscribeCount(id_1, 1, kWait), "scope 1 subscribe did not reach the publisher");
+    const auto reported = publisher.SubscribeCount(id_1);
+
+    publisher.PublishNamespace(MakeTrack("a", "", 2));
+    CHECK_EQ(publisher.SubscribeCount(id_1), reported);
+    CHECK_EQ(publisher.SubscribeCount(TrackId{ ScopeId{ 2 }, id_1.hash }), 0);
+
+    publisher.PublishNamespace(MakeTrack("a", "", 1));
+    CHECK_EQ(publisher.SubscribeCount(id_1), reported + 1);
+}
+
+TEST_CASE("Namespaces with the same tuples in two scopes are separate")
+{
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+
+    const auto room_1 = MakeTrack("room", "", 1);
+    const auto room_2 = MakeTrack("room", "", 2);
+    publisher.PublishNamespace(room_1);
+    publisher.PublishNamespace(room_2);
+    REQUIRE_MESSAGE(subscriber.WaitNamespace(room_1, kWait), "scope 1 namespace did not arrive");
+    REQUIRE_MESSAGE(subscriber.WaitNamespace(room_2, kWait), "scope 2 namespace did not arrive");
+    CHECK_FALSE(subscriber.HasNamespace(MakeTrack("room", "")));
+
+    publisher.WithdrawNamespace(room_1);
+    REQUIRE_MESSAGE(subscriber.WaitNamespaceGone(room_1, kWait), "scope 1 namespace was not withdrawn");
+    CHECK(subscriber.HasNamespace(room_2));
+}
+
+TEST_CASE("Calls without a scope act on scope 0")
+{
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+
+    const auto track = MakeTrack("single", "t");
+    const auto hash = PeerManager::HashTrack(track);
+    publisher.Publish(track, Bytes("first"));
+    REQUIRE_MESSAGE(subscriber.WaitTrack(track, kWait), "announcement did not arrive");
+    subscriber.Subscribe(track);
+    REQUIRE_MESSAGE(subscriber.WaitPayload(hash, kWait), "first datagram did not arrive");
+
+    CHECK(publisher.node().HasSubscribers(hash));
+    CHECK(publisher.node().HasSubscribers(ScopeId{}, hash));
+    CHECK_FALSE(publisher.node().HasSubscribers(ScopeId{ 1 }, hash));
+
+    auto bytes = std::make_shared<const std::vector<uint8_t>>(Bytes("without-scope"));
+    publisher.node().SendData(hash, 10, 1000, DataType::kNewStream, 2, 0, bytes);
+    publisher.node().EndSubgroup(hash, 2, 0);
+    REQUIRE_MESSAGE(subscriber.WaitBytes(hash, "without-scope", kWait), "stream object did not arrive");
+
+    subscriber.node().Unsubscribe(hash);
+    const auto deadline = std::chrono::steady_clock::now() + kWait;
+    while (publisher.node().HasSubscribers(hash) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_FALSE(publisher.node().HasSubscribers(hash));
 }
 
 TEST_CASE("A relay drops a peer that answers CONNECT with an error")
