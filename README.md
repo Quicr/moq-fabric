@@ -23,13 +23,14 @@ Methods the application calls:
 - `SendData` / `EndSubgroup` forward objects
 - `HasSubscribers` reports whether any peer still wants a track
 - `HashTrack` returns the full-name hash used by the calls above. Those calls also take the scope ID that `TrackName::scope_id` names, or omit it for scope 0.
+- `RequestTrackStatus` asks the relay that announced a track for its state. `AnswerTrackStatus` / `RejectRequest` answer such a request from a peer
 - `AddPeer` / `RemovePeer` / `RestartPeer` dial, drop, or reconnect a peer after startup
 - `SetPeerMetric` sets the cost advertised on one peering session when that cost is above `Config::node_metric` (default `100`)
 - `Peers` returns each accepted and dialed session, including smoothed RTT, metrics, subscribe and publish counts, and open streams
 - `LocalNodeId` is the numeric id assigned from `node_id` at startup. `FormatNodeId` prints it as `high.high:low.low`
 
 `moq::fabric::Delegate` is the callback interface. The library invokes it when a peer subscribes, withdraws,
-announces, delivers an object, or connects and disconnects. LAPS implements the delegate and translates
+announces, delivers an object, sends or answers a request, or connects and disconnects. LAPS implements the delegate and translates
 those events into MoQ.
 
 ## Build

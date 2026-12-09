@@ -159,6 +159,17 @@ namespace moq::fabric {
         return { ToNamespace(name.name_space), name.name, name.scope_id };
     }
 
+    inline TrackName ToTrackName(const FullName& name)
+    {
+        TrackName out;
+        out.name = name.name;
+        out.scope_id = name.scope_id;
+        for (const auto& entry : name.name_space.GetEntries()) {
+            out.name_space.emplace_back(entry.begin(), entry.end());
+        }
+        return out;
+    }
+
     /// A full-name hash is unique only inside one scope.
     struct TrackKey
     {

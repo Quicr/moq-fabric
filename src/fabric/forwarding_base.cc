@@ -739,6 +739,62 @@ namespace moq::fabric {
         }
     }
 
+    std::optional<NodeIdValueType> ForwardingBase::PublisherFor(const FullName& track)
+    {
+        std::lock_guard _(mutex_);
+
+        auto rank = [&](NodeIdValueType node_id) -> std::optional<PathRank> {
+            const auto best = nodes_best_.find(node_id);
+            if (best == nodes_best_.end()) {
+                return std::nullopt;
+            }
+            const auto session = best->second.lock();
+            if (!session) {
+                return std::nullopt;
+            }
+            const auto item = nodes_.find({ node_id, session->GetSessionId() });
+            if (item == nodes_.end()) {
+                return std::nullopt;
+            }
+            return RankPath(item->second.node_info, session);
+        };
+
+        auto pick = [&](TrackKey key, uint8_t kind) -> std::optional<NodeIdValueType> {
+            const auto announced = announces_.find(key);
+            if (announced == announces_.end()) {
+                return std::nullopt;
+            }
+            std::optional<NodeIdValueType> chosen;
+            std::optional<PathRank> chosen_rank;
+            for (const auto& [node_id, info] : announced->second) {
+                if (node_id == local_node_id_ || (info.details.kinds & kind) == 0) {
+                    continue;
+                }
+                const auto node_rank = rank(node_id);
+                if (node_rank && (!chosen_rank || *node_rank < *chosen_rank)) {
+                    chosen = node_id;
+                    chosen_rank = node_rank;
+                }
+            }
+            return chosen;
+        };
+
+        if (auto exact =
+              pick({ track.scope_id, TrackHash(track.name_space, track.name).track_fullname_hash }, kTrackKind)) {
+            return exact;
+        }
+
+        const auto& entries = track.name_space.GetEntries();
+        for (auto length = entries.size(); length > 0; --length) {
+            const NameSpace prefix(std::span<const std::span<const uint8_t>>(entries.data(), length));
+            const TrackKey key{ track.scope_id, TrackHash(prefix, std::span<const uint8_t>{}).track_fullname_hash };
+            if (auto covering = pick(key, kNamespaceKind)) {
+                return covering;
+            }
+        }
+        return std::nullopt;
+    }
+
     std::weak_ptr<PeerSession> ForwardingBase::GetBestPeerSession(NodeIdValueType node_id)
     {
         std::lock_guard _(mutex_);

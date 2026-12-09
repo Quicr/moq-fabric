@@ -542,6 +542,15 @@ namespace moq::fabric {
         SendControl(node_info.Serialize(true, withdraw));
     }
 
+    bool PeerSession::SendRouted(std::vector<uint8_t> msg) const
+    {
+        if (status_ != StatusValue::kConnected || !IsUsable() || control_stream_ == nullptr)
+            return false;
+
+        SendControl(std::move(msg));
+        return true;
+    }
+
     void PeerSession::SendConnect()
     {
         fabric::Connect connect;
@@ -710,6 +719,12 @@ namespace moq::fabric {
                         manager_.AnnounceInfoReceived(GetSessionId(), announce_info, true);
                         break;
                     }
+
+                    case MsgType::kTrackStatus:
+                    case MsgType::kTrackStatusOk:
+                    case MsgType::kRequestError:
+                        manager_.RoutedMessageReceived(static_cast<MsgType>(type), msg_bytes);
+                        break;
 
                     default: {
                         SPDLOG_LOGGER_DEBUG(config_.logger, "Invalid message type {}", static_cast<int>(type));

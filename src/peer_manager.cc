@@ -152,4 +152,19 @@ namespace moq::fabric {
         return TrackHash(name).track_fullname_hash;
     }
 
+    std::optional<std::uint64_t> PeerManager::RequestTrackStatus(const TrackName& name)
+    {
+        return impl_->engine.RequestTrackStatus(name);
+    }
+
+    void PeerManager::AnswerTrackStatus(const PeerRequest& request, const TrackStatusOk& ok)
+    {
+        impl_->engine.AnswerTrackStatus(request, ok);
+    }
+
+    void PeerManager::RejectRequest(const PeerRequest& request, const RequestError& error)
+    {
+        impl_->engine.RejectRequest(request, error);
+    }
+
 } // namespace moq::fabric

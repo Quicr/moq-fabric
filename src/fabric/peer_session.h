@@ -117,6 +117,7 @@ namespace moq::fabric {
 
         void FinishStream(const std::shared_ptr<QuicStream>& stream);
         void SendNodeInfo(const NodeInfo& node_info, bool withdraw = false) const;
+        bool SendRouted(std::vector<uint8_t> msg) const;
         /**
          * @param advance_seq  Origin refreshes must leave the stored sequence unchanged. A new sequence
          *      is a subscribe update. Syncing an existing subscribe to a new peer is not one.

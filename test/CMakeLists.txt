@@ -27,6 +27,7 @@ add_executable(moq_fabric_test
     fabric_data_header.cc
     fabric_info_base.cc
     fabric_integration.cc
+    fabric_requests.cc
     fabric_name.cc
     fabric_delegate.cc
 )

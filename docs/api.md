@@ -19,6 +19,7 @@ Everything below is in namespace `moq::fabric`. The wire format is described in 
 - [Announcements](#announcements)
 - [Subscribes](#subscribes)
 - [Objects](#objects)
+- [Track status](#track-status)
 - [Delegate](#delegate)
 - [Two relays, one object](#two-relays-one-object)
 - [Examples](#examples)
@@ -68,7 +69,7 @@ peers.SetDelegate(nullptr);
 
 Call `SetDelegate(nullptr)` before the delegate is destroyed. A callback that has already started may still finish, so destroy the `PeerManager` before the delegate object. A practical order is: clear the delegate, destroy the manager, then destroy the delegate.
 
-`PeerManager` methods are called from the application thread. `Delegate` methods run on peering threads. `examples/producer.cc` calls `SendData` from `OnPeerSubscribe` and keeps sending while a subscriber remains. Protect any state the callback shares with other threads. Do not destroy the manager or the delegate from inside a callback.
+`PeerManager` methods are called from the application thread. `Delegate` methods run on peering threads, and `OnPeerRequestError` can also run on the thread that checks peers and request timeouts. `examples/producer.cc` calls `SendData` from `OnPeerSubscribe` and keeps sending while a subscriber remains. Protect any state the callback shares with other threads. Do not destroy the manager or the delegate from inside a callback.
 
 Announcements and subscribes made before a session is up are stored and sent when that session finishes its handshake.
 
@@ -105,6 +106,7 @@ struct Config {
 | `tls_key_filename` | Path to the matching private key file. |
 | `object_ttl_ms` | TTL, in milliseconds, attached when a subgroup stream is finished. `SendData` takes its own TTL. Default `5000`. |
 | `check_interval_ms` | How often disconnected outbound peers are dialed again. Values below `2000` are raised to `2000`. Default `5000`. |
+| `request_timeout_ms` | How long a request that this node sends waits for its answer before it fails with `kRequestTimeout`. Default `5000`. |
 | `init_queue_size` | Accepted on `Config` and not read by the current library. |
 | `debug` | When true, peer sessions log extra subscriber-node-set detail. |
 | `logger` | spdlog logger. When empty, the library creates or reuses a color stderr logger named `moq-fabric-` plus `node_id`. |
@@ -485,6 +487,38 @@ peers.EndSubgroup(scope, track_hash, kGroup, kSubgroup, /*reset=*/true);
 
 The subscriber receives payload bytes in `Delegate::OnPeerData`, with the scope and full-name hash of the track. `session_id` is the ingress peering session. A QUIC stream id is unique only on that session. For a datagram, `is_new_stream` is false and `stream_id` is empty. For a stream object, `stream_id` is set and `is_new_stream` is true on the first object of that QUIC stream. `OnPeerStreamClosed` follows when the peer closes that stream. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
+## Track status
+
+`RequestTrackStatus` asks the node that announced a track for the track's state. That is the node that announced the track itself or, failing that, the longest namespace covering it. When several nodes match equally, the one with the lowest path cost wins. This node's own announcements do not count.
+
+```cpp
+const auto request_id = peers.RequestTrackStatus(camera);
+if (!request_id) {
+    // The fabric does not know a reachable node that announced the track.
+}
+```
+
+The answer arrives once, as `OnPeerTrackStatusOk(request_id, ok)` or as `OnPeerRequestError(request_id, error)`. `ok.largest` is empty when the track does not have objects yet. The answer runs on a peering thread and can arrive before `RequestTrackStatus` returns, so hold the lock that guards the application's request state across the call and in the callbacks.
+
+The publishing relay receives `OnPeerTrackStatus(request, name)`. It answers with `AnswerTrackStatus` or `RejectRequest`, from the callback or later:
+
+```cpp
+void OnPeerTrackStatus(const moq::fabric::PeerRequest& request, const moq::fabric::TrackName& name) override
+{
+    moq::fabric::TrackStatusOk ok;
+    ok.group_order = moq::fabric::GroupOrder::kAscending;
+    ok.largest = moq::fabric::Location{ 12, 4 };
+    peers_.AnswerTrackStatus(request, ok);
+}
+```
+
+`RequestError::code` is a MoQT REQUEST_ERROR code. The library sends two codes itself:
+
+| Constant | Code | When |
+| --- | --- | --- |
+| `kRequestInternalError` | `0x0` | A relay on the way does not have a route to the publisher, or the publisher left the node table. |
+| `kRequestTimeout` | `0x2` | The answer did not arrive within `Config::request_timeout_ms`. Timeouts are checked every half `check_interval_ms`, so the error can arrive up to that much later. |
+
 ## Delegate
 
 ```cpp
@@ -517,6 +551,10 @@ class Delegate {
                                     std::uint64_t stream_id,
                                     bool reset);
 
+    virtual void OnPeerTrackStatus(const PeerRequest& request, const TrackName& name);
+    virtual void OnPeerTrackStatusOk(std::uint64_t request_id, const TrackStatusOk& ok);
+    virtual void OnPeerRequestError(std::uint64_t request_id, const RequestError& error);
+
     virtual void OnPeerUp(std::uint64_t session_id);
     virtual void OnPeerDown(std::uint64_t session_id);
 };
@@ -534,6 +572,9 @@ Four callbacks also have a form without `scope_id`: `OnPeerUnsubscribe`, `OnPeer
 | `OnPeerTrack` | A peer announced or withdrew one track. `encoding` is the publisher's MoQT draft. |
 | `OnPeerData` | Object bytes for a name this node subscribed to. `session_id` and `stream_id` identify the ingress stream. |
 | `OnPeerStreamClosed` | The peer closed the stream that carried objects for `track_hash`, or the ingress session was purged. |
+| `OnPeerTrackStatus` | A peer asked about a track that this node announced, itself or through a namespace. Answer with `AnswerTrackStatus` or `RejectRequest`. |
+| `OnPeerTrackStatusOk` | The answer to `RequestTrackStatus`. |
+| `OnPeerRequestError` | A request that this node sent failed. This is the last callback for that id. |
 | `OnPeerUp` | An outbound or accepted session finished its handshake. `session_id` identifies that QUIC connection. |
 | `OnPeerDown` | That session disconnected. Subscriptions learned only through it are withdrawn. |
 
