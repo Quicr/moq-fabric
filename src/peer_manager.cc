@@ -59,12 +59,12 @@ namespace moq::fabric {
 
     void PeerManager::Unsubscribe(std::uint64_t track_hash)
     {
-        impl_->engine.Unsubscribe(track_hash);
+        impl_->engine.Unsubscribe(TrackKey{ ScopeId{}, track_hash });
     }
 
     bool PeerManager::HasSubscribers(std::uint64_t track_hash) const
     {
-        return impl_->engine.HasSubscribers(track_hash);
+        return impl_->engine.HasSubscribers(TrackKey{ ScopeId{}, track_hash });
     }
 
     std::vector<PeerSnapshot> PeerManager::Peers()
@@ -107,12 +107,13 @@ namespace moq::fabric {
                                uint64_t subgroup_id,
                                std::shared_ptr<const std::vector<uint8_t>> data)
     {
-        impl_->engine.SendData(track_hash, priority, ttl_ms, type, group_id, subgroup_id, std::move(data));
+        impl_->engine.SendData(
+          TrackKey{ ScopeId{}, track_hash }, priority, ttl_ms, type, group_id, subgroup_id, std::move(data));
     }
 
     void PeerManager::EndSubgroup(std::uint64_t track_hash, uint64_t group_id, uint64_t subgroup_id, bool reset)
     {
-        impl_->engine.EndSubgroup(track_hash, group_id, subgroup_id, reset);
+        impl_->engine.EndSubgroup(TrackKey{ ScopeId{}, track_hash }, group_id, subgroup_id, reset);
     }
 
     std::uint64_t PeerManager::HashTrack(const TrackName& name)

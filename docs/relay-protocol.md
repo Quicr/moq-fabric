@@ -109,7 +109,7 @@ A withdraw names the full node information. The receiver drops the path learned 
 
 `SumMetric` is the node metric plus the metric on each hop. `SumSrtt` is the sum of the hop RTT fields. A direct advertisement has `SumSrtt` 0. The RTT of the direct session is written into the hop when this node forwards the advertisement, so the next relay sees it.
 
-After a source node leaves the node table, subscribe sequences for that source are kept for 30 seconds. This node's own sequences are kept until the process exits. The origin also writes them next to the configured certificate, in `subscribe-seq-<node id>`, or under the system temp directory when the certificate path has no directory. The file is local state. It is not a protocol message. A version 2 file stores the track hash, epoch, and sequence so a restart continues the counter.
+After a source node leaves the node table, subscribe sequences for that source are kept for 30 seconds. This node's own sequences are kept until the process exits. The origin also writes them next to the configured certificate, in `subscribe-seq-<node id>`, or under the system temp directory when the certificate path has no directory. The file is local state. It is not a protocol message. A version 3 file stores the scope, track hash, epoch, and sequence so a restart continues the counter. A version 2 file has no scope and loads as scope 0.
 
 ## Names and hashes
 

@@ -25,7 +25,7 @@ namespace moq::fabric {
     /// Last epoch and sequence this source sent for one track. Not a credential.
     struct SavedSubscribeSequence
     {
-        std::uint64_t track_hash{ 0 };
+        TrackKey track;
         std::uint16_t epoch{ 0 };
         std::uint16_t seq{ 0 };
     };
@@ -67,7 +67,7 @@ namespace moq::fabric {
         /// One ingress stream whose objects were delivered to the local subscriber.
         struct DeliveredStream
         {
-            std::uint64_t track_hash{ 0 };
+            TrackKey track;
             std::uint64_t stream_id{ 0 };
         };
 
@@ -82,7 +82,7 @@ namespace moq::fabric {
 
         /// Remember an ingress stream delivered to the local subscriber.
         /// Returns false when that session's forwarding state is already gone, so the caller closes it now.
-        bool NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, std::uint64_t track_hash);
+        bool NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, TrackKey track);
 
         /// The ingress stream closed. A later purge of the session must not close it again.
         void ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id);
@@ -138,16 +138,13 @@ namespace moq::fabric {
         void ExpireSubscribeSequences(std::chrono::steady_clock::time_point now);
 
         /// Greatest sequence accepted for this source and track, after applying retention.
-        std::optional<std::uint16_t> StoredSequence(std::uint64_t track_fullname_hash, NodeIdValueType source);
+        std::optional<std::uint16_t> StoredSequence(TrackKey track, NodeIdValueType source);
 
         /// Epoch of the retained counter, after applying retention.
-        std::optional<std::uint16_t> StoredEpoch(std::uint64_t track_fullname_hash, NodeIdValueType source);
+        std::optional<std::uint16_t> StoredEpoch(TrackKey track, NodeIdValueType source);
 
         /// Restores a counter learned before this process started. Does not install a subscribe.
-        void SeedSequence(std::uint64_t track_fullname_hash,
-                          NodeIdValueType source,
-                          std::uint16_t seq,
-                          std::uint16_t epoch = 0);
+        void SeedSequence(TrackKey track, NodeIdValueType source, std::uint16_t seq, std::uint16_t epoch = 0);
 
         /// Counters this node has stored for subscribes it originated.
         std::vector<SavedSubscribeSequence> SequencesFor(NodeIdValueType source);
@@ -161,14 +158,14 @@ namespace moq::fabric {
 
         /**
          * @brief Gets subscribe information
-         * @details Get the subscribe information for track fullname hash and source node id
+         * @details Get the subscribe information for a track and source node id
          *
-         * @param track_fullname_hash       Track fullname has for the client manager subscription
+         * @param track                     Scope and full-name hash of the client manager subscription
          * @param src_node_id               Source node ID for the subscribe info
          *
          * @return SubscribeInfo detailing for the matching subscribe, nullopt if not found
          */
-        std::optional<SubscribeInfo> GetSubscribe(uint64_t track_fullname_hash, NodeIdValueType src_node_id);
+        std::optional<SubscribeInfo> GetSubscribe(TrackKey track, NodeIdValueType src_node_id);
 
         /**
          * @brief Add or update an announce in the info base
@@ -215,6 +212,7 @@ namespace moq::fabric {
          *      on namespace and name. If exact is false, then node ids will be returned matching
          *      the name_space as a prefix lookup.
          *
+         * @param scope_id         Only announces in this scope match
          * @param name_space        Namespace or prefix namespace used to prefix match announces to find ids
          * @param name              Zero len if no name. If present, the name_space and name will be used
          * @param exact             True to indicate full namespace and name match. Name MUST be defined
@@ -222,7 +220,10 @@ namespace moq::fabric {
          *
          * @returns a set of announce source node Ids
          */
-        std::set<NodeIdValueType> GetAnnounceIds(NameSpace name_space, std::vector<uint8_t> name, bool exact);
+        std::set<NodeIdValueType> GetAnnounceIds(ScopeId scope_id,
+                                                 NameSpace name_space,
+                                                 std::vector<uint8_t> name,
+                                                 bool exact);
 
         /**
          * @brief Gets the best peer session for given node id
@@ -277,7 +278,7 @@ namespace moq::fabric {
          */
         std::unordered_map<NodeIdValueType, std::weak_ptr<PeerSession>> nodes_best_;
 
-        std::map<std::uint64_t, std::map<NodeIdValueType, SubscribeInfo>> subscribes_;
+        std::map<TrackKey, std::map<NodeIdValueType, SubscribeInfo>> subscribes_;
 
         /**
          * @brief Identity of one egress stream held by a forwarding entry
@@ -397,9 +398,9 @@ namespace moq::fabric {
          *   is updated by peering manager on peer received subscribes when relay has local
          *   announcement matching the subscribe
          *
-         *   Key is the track full name hash and the egress peer session id
+         *   Key is the track and the egress peer session id
          */
-        std::map<std::pair<std::uint64_t, PeerSessionId>, FibEntry> client_fib_;
+        std::map<std::pair<TrackKey, PeerSessionId>, FibEntry> client_fib_;
 
         /**
          * @brief Peer forwarding information base (table)
@@ -418,7 +419,7 @@ namespace moq::fabric {
          *
          * @details State map tracks both PUBLISH and PUBLISH_NAMESPACE. Name does not have to be defined.
          */
-        std::map<std::uint64_t, std::map<NodeIdValueType, AnnounceInfo>> announces_;
+        std::map<TrackKey, std::map<NodeIdValueType, AnnounceInfo>> announces_;
 
         /**
          * @brief State map of prefix matchable tuple hashes to full announce namespace/name hash
@@ -430,9 +431,9 @@ namespace moq::fabric {
          *      matching by hashing each tuple using the combined hash of the previous tuples.  This produces
          *      a flat table of namespace tuple hashes that can be looked up using O(1) to find the prefix hash
          *      that matches the lookup prefix hash.  The vaule is a set of full hash values to be used
-         *      to find in the announces_ state map.
+         *      to find in the announces_ state map. Keyed by scope first, so a prefix matches only inside one scope.
          */
-        std::map<std::uint64_t, std::set<std::uint64_t>> prefix_lookup_announces_;
+        std::map<std::pair<ScopeId, std::uint64_t>, std::set<TrackKey>> prefix_lookup_announces_;
 
         /**
          * @brief Nodes by peer session id
@@ -441,8 +442,8 @@ namespace moq::fabric {
          */
         std::map<PeerSessionId, std::set<NodeIdValueType>> nodes_by_peer_session_;
 
-        /// Ingress streams delivered locally, by session id then stream id. The value is the track hash.
-        std::map<PeerSessionId, std::map<std::uint64_t, std::uint64_t>> local_streams_;
+        /// Ingress streams delivered locally, by session id then stream id.
+        std::map<PeerSessionId, std::map<std::uint64_t, TrackKey>> local_streams_;
         // Recursive so a callback on the network thread can re-enter while a forwarding update holds it.
         // Two relays on one node run on different QUIC threads and both update these tables.
         mutable std::recursive_mutex mutex_;
@@ -476,18 +477,19 @@ namespace moq::fabric {
         void ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::time_point now);
 
         NodeIdValueType local_node_id_{ 0 };
-        std::map<std::pair<std::uint64_t, NodeIdValueType>, SubscribeSeqRecord> subscribe_seq_;
+        std::map<std::pair<TrackKey, NodeIdValueType>, SubscribeSeqRecord> subscribe_seq_;
         /// Peer sessions that advertised each announce. A local publish has no entry, so a
         /// peer withdraw cannot erase it. Keyed like announces_.
-        std::map<std::uint64_t, std::map<NodeIdValueType, AnnounceCarriers>> announce_carriers_;
+        std::map<TrackKey, std::map<NodeIdValueType, AnnounceCarriers>> announce_carriers_;
     };
 
-    /// Writes track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.
+    /// Writes scopes, track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.
     bool SaveSubscribeSequenceFile(const std::filesystem::path& path,
                                    const std::vector<SavedSubscribeSequence>& rows);
 
     /// Empty when the file is missing or unreadable. A readable file is returned at any age.
     /// The source still has the counter and continues from it. A version 1 file has no epoch and loads as epoch 0.
+    /// Versions 1 and 2 have no scope and load as scope 0.
     std::vector<SavedSubscribeSequence> LoadSubscribeSequenceFile(const std::filesystem::path& path);
 
 }
