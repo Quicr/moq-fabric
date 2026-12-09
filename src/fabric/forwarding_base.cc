@@ -191,6 +191,8 @@ namespace moq::fabric {
             }
         }
 
+        std::erase_if(withdrawn_sns_, [&](const auto& key) { return key.first == peer_session_id; });
+
         if (auto streams = local_streams_.find(peer_session_id); streams != local_streams_.end()) {
             result.streams.reserve(streams->second.size());
             for (const auto& [stream_id, track_hash] : streams->second) {

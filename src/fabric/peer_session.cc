@@ -10,6 +10,7 @@
 #include "fabric/messages/node_info.h"
 #include "fabric/messages/subscribe_info.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
@@ -412,6 +413,13 @@ namespace moq::fabric {
             return;
         }
         connection_->Post(std::move(fn));
+    }
+
+    bool PeerSession::ReceivingOn(SubscribeNodeSetId sns_id) const
+    {
+        return std::any_of(rx_stream_headers_.begin(), rx_stream_headers_.end(), [sns_id](const auto& stream) {
+            return stream.second.sns_id == sns_id;
+        });
     }
 
     void PeerSession::CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag)
@@ -885,7 +893,11 @@ namespace moq::fabric {
                                 data_header.track_full_name_hash);
             manager_.CloseStream(conn_id, data_header.sns_id, stream_id, data_header.track_full_name_hash, flag);
 
+            const auto sns_id = data_header.sns_id;
             rx_stream_headers_.erase(header_it);
+            if (!ReceivingOn(sns_id)) {
+                manager_.SnsUnused(conn_id, sns_id);
+            }
 
         } else if (!had_pending) {
             SPDLOG_LOGGER_DEBUG(LOGGER,

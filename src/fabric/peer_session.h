@@ -115,6 +115,9 @@ namespace moq::fabric {
 
         void CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag);
 
+        /// True while an object stream from the peer uses this SNS. Call it on the connection's thread.
+        bool ReceivingOn(SubscribeNodeSetId sns_id) const;
+
         void FinishStream(const std::shared_ptr<QuicStream>& stream);
         void SendNodeInfo(const NodeInfo& node_info, bool withdraw = false) const;
         /**

@@ -413,6 +413,9 @@ namespace moq::fabric {
          */
         std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, std::map<PeerSessionId, FibEntry>> peer_fib_;
 
+        /// Keys of peer_fib_ that the peer has withdrawn while streams from it still used them.
+        std::set<std::pair<PeerSessionId, SubscribeNodeSetId>> withdrawn_sns_;
+
         /**
          * @brief State map of announces received
          *
