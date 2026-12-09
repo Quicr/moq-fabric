@@ -220,7 +220,7 @@ namespace moq::fabric {
           NodeId().Value(subscribe_info.track.source_node_id),
           withdraw);
 
-        std::lock_guard ib_lock(info_base_->mutex_);
+        std::unique_lock ib_lock(info_base_->mutex_);
 
         std::shared_ptr<PeerSession> peer_session;
         if (auto server_it = server_peer_sessions_.find(peer_session_id); server_it != server_peer_sessions_.end()) {
@@ -325,17 +325,18 @@ namespace moq::fabric {
             // A restored session sends the same subscribe again. The record is not new, but the
             // forwarding path is, and the publisher has to start sending onto it.
             if (is_updated || path_ready || live_replay) {
-                if (auto* delegate = LoadDelegate()) {
-                    SPDLOG_LOGGER_DEBUG(LOGGER,
-                                        "Notifying delegate of subscribe fullname: {} new_group_request: {}",
-                                        subscribe_info.details.track_hash.track_fullname_hash,
-                                        subscribe_info.details.new_group_request_id.has_value()
-                                          ? static_cast<std::int64_t>(*subscribe_info.details.new_group_request_id)
-                                          : std::int64_t{ -1 });
-                    delegate->OnPeerSubscribe(ToTrackName(subscribe_info.track.name_space, subscribe_info.track.name),
-                                              subscribe_info.details.track_hash.track_fullname_hash,
-                                              ToParams(subscribe_info));
-                }
+                SPDLOG_LOGGER_DEBUG(LOGGER,
+                                    "Notifying delegate of subscribe fullname: {} new_group_request: {}",
+                                    subscribe_info.details.track_hash.track_fullname_hash,
+                                    subscribe_info.details.new_group_request_id.has_value()
+                                      ? static_cast<std::int64_t>(*subscribe_info.details.new_group_request_id)
+                                      : std::int64_t{ -1 });
+                subscribe_events_.push_back(
+                  [name = ToTrackName(subscribe_info.track.name_space, subscribe_info.track.name),
+                   track_hash = subscribe_info.details.track_hash.track_fullname_hash,
+                   params = ToParams(subscribe_info)](Delegate& delegate) {
+                      delegate.OnPeerSubscribe(name, track_hash, params);
+                  });
             }
         } else {
             const auto track_hash = subscribe_info.details.track_hash.track_fullname_hash;
@@ -412,16 +413,40 @@ namespace moq::fabric {
                 SPDLOG_LOGGER_INFO(LOGGER, "No peers left for subscribe fullname: {}", track_hash);
             }
 
-            if (auto* delegate = LoadDelegate()) {
-                // A leftover fib is not a subscriber. The publisher stops when no remote node
-                // still wants the track.
-                delegate->OnPeerUnsubscribe(track_hash, remote_subscribers);
-            }
+            // A leftover fib is not a subscriber. The publisher stops when no remote node
+            // still wants the track.
+            subscribe_events_.push_back([track_hash, remote_subscribers](Delegate& delegate) {
+                delegate.OnPeerUnsubscribe(track_hash, remote_subscribers);
+            });
         }
 
+        ReportSubscribeEvents(ib_lock);
     } catch (const std::exception& e) {
         SPDLOG_LOGGER_ERROR(LOGGER, "Caught exception during subscribe info received: {}", e.what());
         // ignore
+    }
+
+    void Engine::ReportSubscribeEvents(std::unique_lock<std::recursive_mutex>& ib_lock)
+    {
+        if (reporting_subscribes_) {
+            return;
+        }
+        reporting_subscribes_ = true;
+        while (!subscribe_events_.empty()) {
+            const auto event = std::move(subscribe_events_.front());
+            subscribe_events_.pop_front();
+
+            ib_lock.unlock();
+            try {
+                if (auto* delegate = LoadDelegate()) {
+                    event(*delegate);
+                }
+            } catch (const std::exception& e) {
+                SPDLOG_LOGGER_ERROR(LOGGER, "Caught exception in a subscribe callback: {}", e.what());
+            }
+            ib_lock.lock();
+        }
+        reporting_subscribes_ = false;
     }
 
     void Engine::AnnounceInfoReceived(PeerSessionId peer_session_id,

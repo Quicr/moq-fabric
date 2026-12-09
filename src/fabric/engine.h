@@ -5,6 +5,8 @@
 #include <moq/fabric/types.h>
 
 #include <atomic>
+#include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -205,6 +207,14 @@ namespace moq::fabric {
         /// New subgroups skipped because every egress was drained or the stream open failed.
         /// Touched only while info_base_->mutex_ is held.
         std::map<std::uint64_t, std::vector<HeldPublish>> held_publish_;
+
+        /// Calls the delegate for subscribe_events_, oldest first, with `ib_lock` released. Returns at once
+        /// when another thread is already doing so: that thread also reports the new events.
+        void ReportSubscribeEvents(std::unique_lock<std::recursive_mutex>& ib_lock);
+
+        /// Subscribe callbacks to make, in the order of the table changes. Guarded by info_base_->mutex_.
+        std::deque<std::function<void(Delegate&)>> subscribe_events_;
+        bool reporting_subscribes_{ false };
         std::mutex mutex_;
         std::shared_ptr<ForwardingBase> info_base_;
         std::atomic<Delegate*> delegate_{ nullptr };
