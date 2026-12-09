@@ -329,7 +329,7 @@ namespace moq::fabric {
              *
              * @details A better peer has been chosen for the subscribers this entry was carrying.
              *      Objects on streams already in `streams` stay on this peer until each stream ends.
-             *      New streams and datagrams use the new peer. The entry is removed once `streams` is empty.
+             *      New streams and datagrams use the new peer. The entry is removed once it is Idle().
              */
             bool drain{ false };
 
@@ -346,6 +346,9 @@ namespace moq::fabric {
             std::unordered_map<StreamKey, OpeningStream, StreamKeyHash> opening;
 
             void ArmOpen(StreamKey key) { opening.try_emplace(key); }
+
+            /// No stream is open or being opened.
+            bool Idle() const { return streams.empty() && opening.empty(); }
 
             /// @return True when the bytes should be sent and the stream then closed.
             ///         `pending` receives object bytes that arrived while the stream was opening.
