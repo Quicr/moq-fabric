@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -299,8 +300,9 @@ namespace {
         Relay(std::string node_id,
               NodeType type,
               std::vector<std::pair<std::string, uint16_t>> peers,
-              const TestIdentity& identity)
-          : port_(EphemeralPort())
+              const TestIdentity& identity,
+              uint16_t port = 0)
+          : port_(port != 0 ? port : EphemeralPort())
         {
             static std::atomic<int> logger_seq{ 0 };
 
@@ -343,6 +345,50 @@ namespace {
         Relay& operator=(const Relay&) = delete;
 
         uint16_t port() const { return port_; }
+
+        PeerManager& node() { return *node_; }
+
+        /// Calls Subscribe from inside OnPeerTrack for every track a peer announces.
+        void SubscribeFromCallback() { app_.subscribe_on_track = true; }
+
+        /// Calls Peers() from inside OnPeerUp.
+        void SnapshotFromCallback() { app_.snapshot_on_up = true; }
+
+        int CallbackSnapshots()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.callback_snapshots;
+        }
+
+        bool WaitPeersUp(int target, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] { return app_.peers_up >= target; });
+        }
+
+        bool WaitPeer(const std::function<bool(const PeerSnapshot&)>& pred, std::chrono::milliseconds timeout)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            do {
+                for (const auto& peer : node_->Peers()) {
+                    if (pred(peer)) {
+                        return true;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            } while (std::chrono::steady_clock::now() < deadline);
+            return false;
+        }
+
+        bool WaitConnectedTo(const std::string& contact, PeerOrigin origin, std::chrono::milliseconds timeout)
+        {
+            return WaitPeer(
+              [&](const PeerSnapshot& peer) {
+                  return peer.identified && peer.contact == contact && peer.origin == origin &&
+                         peer.status == PeerLinkStatus::kConnected;
+              },
+              timeout);
+        }
 
         void Publish(const TrackName& name, std::vector<uint8_t> payload)
         {
@@ -543,6 +589,9 @@ namespace {
             std::map<std::uint64_t, std::vector<std::vector<uint8_t>>> history;
             std::vector<TrackName> tracks;
             std::map<std::uint64_t, int> subscribes;
+            std::atomic<bool> subscribe_on_track{ false };
+            std::atomic<bool> snapshot_on_up{ false };
+            int callback_snapshots{ 0 };
 
             bool HasTrack(const TrackName& name) const
             {
@@ -556,6 +605,13 @@ namespace {
 
             void OnPeerUp(std::uint64_t) override
             {
+                if (snapshot_on_up && peers != nullptr) {
+                    const auto snapshot = peers->Peers();
+                    std::lock_guard lock(mu);
+                    if (!snapshot.empty()) {
+                        ++callback_snapshots;
+                    }
+                }
                 {
                     std::lock_guard lock(mu);
                     ++peers_up;
@@ -601,6 +657,13 @@ namespace {
                     } else if (!HasTrack(name)) {
                         tracks.push_back(name);
                     }
+                }
+                if (subscribe_on_track && !withdrawn && peers != nullptr) {
+                    SubscribeParams params;
+                    params.priority = 10;
+                    params.delivery_timeout_ms = 1000;
+                    params.forward = 1;
+                    peers->Subscribe(name, params);
                 }
                 cv.notify_all();
             }
@@ -927,4 +990,378 @@ TEST_CASE("Restarting the edge peer resumes both publishes")
                     "left subgroup did not resume after the peer restarted");
     REQUIRE_MESSAGE(left.WaitBytes(right_hash, "right-restored", kWait),
                     "right subgroup did not resume after the peer restarted");
+}
+
+namespace {
+
+    std::pair<std::uint16_t, std::uint16_t> TwoPorts()
+    {
+        const auto first = EphemeralPort();
+        auto second = EphemeralPort();
+        while (second == first) {
+            second = EphemeralPort();
+        }
+        return { first, second };
+    }
+
+    /// Sends datagrams in new groups until one arrives. A datagram sent while forwarding is
+    /// still being rebuilt is dropped, so a single send is not enough after churn.
+    bool SendUntilReceived(Relay& sender,
+                           Relay& receiver,
+                           std::uint64_t track_hash,
+                           std::uint64_t first_group,
+                           std::string_view text)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        for (auto group = first_group; std::chrono::steady_clock::now() < deadline; ++group) {
+            sender.Send(track_hash, DataType::kDatagram, group, Bytes(text));
+            if (receiver.WaitBytes(track_hash, text, std::chrono::milliseconds(200))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    class CountingDelegate : public Delegate
+    {
+      public:
+        void OnPeerData(std::uint64_t,
+                        std::uint64_t,
+                        bool,
+                        std::optional<std::uint64_t>,
+                        std::shared_ptr<const std::vector<uint8_t>>) override
+        {
+            ++data;
+        }
+
+        std::atomic<int> data{ 0 };
+    };
+
+    class Repeat
+    {
+      public:
+        Repeat(std::function<void(int)> fn, std::chrono::milliseconds pause)
+          : thread_([this, fn = std::move(fn), pause] {
+              for (int i = 0; !stop_; ++i) {
+                  fn(i);
+                  std::this_thread::sleep_for(pause);
+              }
+          })
+        {
+        }
+
+        ~Repeat()
+        {
+            stop_ = true;
+            thread_.join();
+        }
+
+        Repeat(const Repeat&) = delete;
+        Repeat& operator=(const Repeat&) = delete;
+
+      private:
+        std::atomic<bool> stop_{ false };
+        std::thread thread_;
+    };
+
+} // namespace
+
+TEST_CASE("Relays that dial each other both connect and exchange data")
+{
+    // a --dial--> b and b --dial--> a at the same time. a starts before b listens, so its
+    // first attempt has to succeed once b comes up or on a later redial.
+    const TestIdentity identity;
+    const auto [port_a, port_b] = TwoPorts();
+
+    Relay a("edge-a", NodeType::kEdge, { { "127.0.0.1", port_b } }, identity, port_a);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", port_a } }, identity, port_b);
+
+    REQUIRE_MESSAGE(a.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait), "a did not connect its dial to b");
+    REQUIRE_MESSAGE(b.WaitConnectedTo("edge-a", PeerOrigin::kDialed, kWait), "b did not connect its dial to a");
+
+    Exchange(a, MakeTrack("edge-a", "object"), Bytes("from-a"), b, MakeTrack("edge-b", "object"), Bytes("from-b"));
+}
+
+TEST_CASE("A relay that restarts on the same port is dialed again")
+{
+    const TestIdentity identity;
+
+    auto left = std::make_unique<Relay>("edge-left", NodeType::kEdge, std::vector<std::pair<std::string, uint16_t>>{}, identity);
+    const auto left_port = left->port();
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left_port } }, identity);
+
+    Exchange(*left,
+             MakeTrack("edge-left", "before"),
+             Bytes("left-before"),
+             right,
+             MakeTrack("edge-right", "before"),
+             Bytes("right-before"));
+
+    const int right_down = right.PeersDown();
+    left.reset();
+    REQUIRE_MESSAGE(right.WaitPeersDown(right_down + 1, kWait), "right did not observe left going away");
+
+    left = std::make_unique<Relay>(
+      "edge-left", NodeType::kEdge, std::vector<std::pair<std::string, uint16_t>>{}, identity, left_port);
+    REQUIRE_MESSAGE(right.WaitConnectedTo("edge-left", PeerOrigin::kDialed, kWait),
+                    "right did not dial left again after it restarted");
+
+    Exchange(*left,
+             MakeTrack("edge-left", "after"),
+             Bytes("left-after"),
+             right,
+             MakeTrack("edge-right", "after"),
+             Bytes("right-after"));
+}
+
+TEST_CASE("An accepted peer added by address is dialed when its inbound session drops")
+{
+    const TestIdentity identity;
+
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    REQUIRE_MESSAGE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait), "a did not accept b");
+
+    const auto added = a.Add("127.0.0.1", b.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    CHECK(added.message.find("already accepted") != std::string::npos);
+
+    const auto removed = b.Remove("127.0.0.1", a.port());
+    REQUIRE_MESSAGE(removed.ok, removed.message);
+
+    REQUIRE_MESSAGE(a.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait),
+                    "a did not dial b after the inbound session closed");
+    Exchange(a, MakeTrack("edge-a", "object"), Bytes("from-a"), b, MakeTrack("edge-b", "object"), Bytes("from-b"));
+}
+
+TEST_CASE("Peers reports origin, address, and RTT for both ends")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+
+    CHECK(dialer.WaitPeer(
+      [&](const PeerSnapshot& peer) {
+          return peer.identified && peer.contact == "edge-a" && peer.origin == PeerOrigin::kDialed &&
+                 peer.status == PeerLinkStatus::kConnected && peer.host == "127.0.0.1" &&
+                 peer.port == listener.port() && peer.srtt_us > 0 && peer.connect_time_us > 0 &&
+                 peer.session_id != 0;
+      },
+      kWait));
+    CHECK(listener.WaitPeer(
+      [&](const PeerSnapshot& peer) {
+          return peer.identified && peer.contact == "edge-b" && peer.origin == PeerOrigin::kAccepted &&
+                 peer.status == PeerLinkStatus::kConnected && peer.srtt_us > 0 && peer.session_id != 0;
+      },
+      kWait));
+    CHECK(dialer.node().Peers().size() == 1);
+    CHECK(listener.node().Peers().size() == 1);
+}
+
+TEST_CASE("Delegate callbacks can call back into the peer manager")
+{
+    // Neither side subscribes from the test thread. OnPeerTrack subscribes, OnPeerSubscribe
+    // sends the object, and OnPeerUp takes a Peers() snapshot.
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    listener.SubscribeFromCallback();
+    listener.SnapshotFromCallback();
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+    dialer.SubscribeFromCallback();
+    dialer.SnapshotFromCallback();
+
+    const auto added = dialer.Add("127.0.0.1", listener.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE(dialer.WaitPeersUp(1, kWait));
+    REQUIRE(listener.WaitPeersUp(1, kWait));
+
+    const auto a_track = MakeTrack("edge-a", "object");
+    const auto b_track = MakeTrack("edge-b", "object");
+    listener.Publish(a_track, Bytes("from-a"));
+    dialer.Publish(b_track, Bytes("from-b"));
+
+    REQUIRE(dialer.WaitPayload(PeerManager::HashTrack(a_track), kWait));
+    REQUIRE(listener.WaitPayload(PeerManager::HashTrack(b_track), kWait));
+    CHECK(BytesAsText(dialer.Payload(PeerManager::HashTrack(a_track))) == "from-a");
+    CHECK(BytesAsText(listener.Payload(PeerManager::HashTrack(b_track))) == "from-b");
+    CHECK(dialer.CallbackSnapshots() >= 1);
+    CHECK(listener.CallbackSnapshots() >= 1);
+}
+
+TEST_CASE("Application threads call the peer manager while the peer restarts")
+{
+    // Several application threads use both relays at once while one thread keeps restarting
+    // the peering session. Forwarding must still work once the churn stops.
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto left_track = MakeTrack("edge-left", "live");
+    const auto right_track = MakeTrack("edge-right", "live");
+    const auto right_hash = PeerManager::HashTrack(right_track);
+    Exchange(left, left_track, Bytes("left-start"), right, right_track, Bytes("right-start"));
+
+    const auto idle_track = MakeTrack("nowhere", "idle");
+    const auto idle_hash = PeerManager::HashTrack(idle_track);
+    std::atomic<int> restarts_ok{ 0 };
+    {
+        Repeat sender(
+          [&](int i) {
+              right.Send(right_hash, DataType::kDatagram, 100 + i, Bytes("churn"));
+          },
+          std::chrono::milliseconds(1));
+        Repeat subscriber(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  left.Subscribe(idle_track);
+              } else {
+                  left.node().Unsubscribe(idle_hash);
+              }
+          },
+          std::chrono::milliseconds(2));
+        Repeat observer(
+          [&](int) {
+              (void)left.node().Peers();
+              (void)right.node().Peers();
+              (void)right.node().HasSubscribers(right_hash);
+          },
+          std::chrono::milliseconds(2));
+        Repeat restarter(
+          [&](int) {
+              if (right.Restart("127.0.0.1", left.port()).ok) {
+                  ++restarts_ok;
+              }
+          },
+          std::chrono::milliseconds(400));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    CHECK(restarts_ok >= 3);
+    REQUIRE_MESSAGE(right.WaitConnectedTo("edge-left", PeerOrigin::kDialed, kWait),
+                    "right did not reconnect after the restarts stopped");
+    CHECK(SendUntilReceived(right, left, right_hash, 1000000, "after-churn"));
+}
+
+TEST_CASE("Destroying a relay with a dial that cannot connect returns promptly")
+{
+    const TestIdentity identity;
+
+    auto relay = std::make_unique<Relay>(
+      "edge-alone",
+      NodeType::kEdge,
+      std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", EphemeralPort() } },
+      identity);
+
+    const auto peers = relay->node().Peers();
+    REQUIRE(peers.size() == 1);
+    CHECK(peers.front().origin == PeerOrigin::kDialed);
+    CHECK(peers.front().status != PeerLinkStatus::kConnected);
+
+    const auto start = std::chrono::steady_clock::now();
+    relay.reset();
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+}
+
+TEST_CASE("Destroying the receiving relay while streams are in flight")
+{
+    const TestIdentity identity;
+
+    auto left = std::make_unique<Relay>("edge-left", NodeType::kEdge, std::vector<std::pair<std::string, uint16_t>>{}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left->port() } }, identity);
+
+    const auto right_track = MakeTrack("edge-right", "live");
+    const auto right_hash = PeerManager::HashTrack(right_track);
+    Exchange(
+      *left, MakeTrack("edge-left", "live"), Bytes("left-start"), right, right_track, Bytes("right-start"));
+
+    const int right_down = right.PeersDown();
+    {
+        Repeat sender(
+          [&](int i) {
+              right.Send(right_hash, DataType::kNewStream, 10 + i, Bytes("stream-object"));
+              right.EndGroup(right_hash, 10 + i);
+          },
+          std::chrono::milliseconds(1));
+        REQUIRE(left->WaitBytes(right_hash, "stream-object", kWait));
+        left.reset();
+        CHECK(right.WaitPeersDown(right_down + 1, kWait));
+    }
+    CHECK(right.node().Peers().size() == 1);
+}
+
+TEST_CASE("No data callbacks arrive after SetDelegate(nullptr) settles")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto right_track = MakeTrack("edge-right", "live");
+    const auto right_hash = PeerManager::HashTrack(right_track);
+    Exchange(left, MakeTrack("edge-left", "live"), Bytes("left-start"), right, right_track, Bytes("right-start"));
+
+    CountingDelegate counter;
+    left.node().SetDelegate(&counter);
+    Repeat sender(
+      [&](int i) {
+          right.Send(right_hash, DataType::kDatagram, 10 + i, Bytes("counted"));
+      },
+      std::chrono::milliseconds(1));
+
+    const auto deadline = std::chrono::steady_clock::now() + kWait;
+    while (counter.data == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(counter.data > 0);
+
+    left.node().SetDelegate(nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int settled = counter.data;
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(counter.data == settled);
+}
+
+TEST_CASE("Five relays in a full mesh deliver every track to every node")
+{
+    const TestIdentity identity;
+    constexpr int kRelays = 5;
+
+    std::vector<std::unique_ptr<Relay>> relays;
+    for (int i = 0; i < kRelays; ++i) {
+        std::vector<std::pair<std::string, uint16_t>> peers;
+        for (const auto& existing : relays) {
+            peers.emplace_back("127.0.0.1", existing->port());
+        }
+        relays.push_back(
+          std::make_unique<Relay>("mesh-" + std::to_string(i), NodeType::kEdge, std::move(peers), identity));
+    }
+
+    std::vector<TrackName> tracks;
+    for (int i = 0; i < kRelays; ++i) {
+        tracks.push_back(MakeTrack("mesh-" + std::to_string(i), "object"));
+        relays[i]->Publish(tracks[i], Bytes("from-mesh-" + std::to_string(i)));
+    }
+
+    for (int i = 0; i < kRelays; ++i) {
+        for (int j = 0; j < kRelays; ++j) {
+            if (i != j) {
+                REQUIRE_MESSAGE(relays[i]->WaitTrack(tracks[j], kWait), "mesh-" << i << " did not learn mesh-" << j);
+                relays[i]->Subscribe(tracks[j]);
+            }
+        }
+    }
+
+    for (int i = 0; i < kRelays; ++i) {
+        for (int j = 0; j < kRelays; ++j) {
+            if (i == j) {
+                continue;
+            }
+            const auto hash = PeerManager::HashTrack(tracks[j]);
+            REQUIRE_MESSAGE(relays[i]->WaitPayload(hash, kWait), "mesh-" << i << " did not receive mesh-" << j);
+            CHECK(BytesAsText(relays[i]->Payload(hash)) == "from-mesh-" + std::to_string(j));
+        }
+    }
 }
