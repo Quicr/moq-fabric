@@ -68,7 +68,8 @@ namespace moq::fabric {
         struct DeliveredStream
         {
             std::uint64_t track_hash{ 0 };
-            std::uint64_t stream_id{ 0 };
+            /// Stream id given to the delegate. Unique across all sessions for the life of this node.
+            std::uint64_t local_stream_id{ 0 };
         };
 
         /// Nodes that were reached only through the purged session, with the advertisement to withdraw.
@@ -80,12 +81,22 @@ namespace moq::fabric {
             std::vector<DeliveredStream> streams;
         };
 
-        /// Remember an ingress stream delivered to the local subscriber.
+        /// A stream id for the delegate that no other ingress stream has used.
+        std::uint64_t NextLocalStreamId();
+
+        /// Remember an ingress stream delivered to the local subscriber under `local_stream_id`.
         /// Returns false when that session's forwarding state is already gone, so the caller closes it now.
-        bool NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, std::uint64_t track_hash);
+        bool NoteLocalStream(PeerSessionId session_id,
+                             std::uint64_t stream_id,
+                             std::uint64_t track_hash,
+                             std::uint64_t local_stream_id);
+
+        /// Local stream id for an ingress stream, or nullopt when it is not recorded.
+        std::optional<std::uint64_t> LocalStreamId(PeerSessionId session_id, std::uint64_t stream_id) const;
 
         /// The ingress stream closed. A later purge of the session must not close it again.
-        void ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id);
+        /// Returns the stream when it was recorded.
+        std::optional<DeliveredStream> ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id);
 
         /**
          * @brief Drop forwarding state installed by one peering session
@@ -441,8 +452,9 @@ namespace moq::fabric {
          */
         std::map<PeerSessionId, std::set<NodeIdValueType>> nodes_by_peer_session_;
 
-        /// Ingress streams delivered locally, by session id then stream id. The value is the track hash.
-        std::map<PeerSessionId, std::map<std::uint64_t, std::uint64_t>> local_streams_;
+        /// Ingress streams delivered locally, by session id then QUIC stream id.
+        std::map<PeerSessionId, std::map<std::uint64_t, DeliveredStream>> local_streams_;
+        std::uint64_t next_local_stream_id_{ 1 };
         // Recursive so a callback on the network thread can re-enter while a forwarding update holds it.
         // Two relays on one node run on different QUIC threads and both update these tables.
         mutable std::recursive_mutex mutex_;

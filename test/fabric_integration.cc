@@ -626,7 +626,7 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerStreamClosed(std::uint64_t, std::uint64_t, std::uint64_t, bool) override
+            void OnPeerStreamClosed(std::uint64_t, std::uint64_t, bool) override
             {
                 if (snapshot_on_up && peers != nullptr) {
                     const auto snapshot = peers->Peers();
@@ -687,8 +687,7 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerData(std::uint64_t,
-                            std::uint64_t track_hash,
+            void OnPeerData(std::uint64_t track_hash,
                             bool,
                             std::optional<std::uint64_t>,
                             std::shared_ptr<const std::vector<uint8_t>> data) override
@@ -1045,7 +1044,6 @@ namespace {
     {
       public:
         void OnPeerData(std::uint64_t,
-                        std::uint64_t,
                         bool,
                         std::optional<std::uint64_t>,
                         std::shared_ptr<const std::vector<uint8_t>>) override

@@ -85,11 +85,7 @@ namespace moq::fabric {
         void ForwardingBaseSyncPeer(PeerSession& peer_session);
         void SnsReceived(PeerSession& peer_session, const SubscribeNodeSet& sns, bool withdraw = false);
 
-        void CloseStream(PeerSessionId peer_session_id,
-                         SubscribeNodeSetId sns,
-                         uint64_t stream_id,
-                         uint64_t track_fullname_hash,
-                         StreamClose flag);
+        void CloseStream(PeerSessionId peer_session_id, SubscribeNodeSetId sns, uint64_t stream_id, StreamClose flag);
 
         void EndSubgroup(std::uint64_t track_full_name_hash,
                          uint64_t group_id,
@@ -197,7 +193,7 @@ namespace moq::fabric {
 
         static void CloseFibStreams(ForwardingBase::FibEntry& entry);
         /// Tell the delegate that streams delivered from a purged session will not close on their own.
-        void ClosePurgedStreams(PeerSessionId session_id, const ForwardingBase::SessionPurge& purged);
+        void ClosePurgedStreams(const ForwardingBase::SessionPurge& purged);
 
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 
