@@ -334,6 +334,11 @@ namespace moq::fabric {
                 if (!closed_notified_) {
                     closed_notified_ = true;
                     closing_ = true;
+                    // picoquic calls back again while the connection drains, which can be
+                    // after this object is gone.
+                    if (cnx_ != nullptr) {
+                        picoquic_set_callback(cnx_, nullptr, nullptr);
+                    }
                     cnx_ = nullptr;
                     auto self = shared_from_this();
                     if (handlers.on_closed) {
