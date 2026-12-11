@@ -200,7 +200,7 @@ namespace moq::fabric {
 
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 
-        bool stop_{ false };
+        std::atomic<bool> stop_{ false };
         /// New subgroups skipped because every egress was drained or the stream open failed.
         /// Touched only while info_base_->mutex_ is held.
         std::map<TrackKey, std::vector<HeldPublish>> held_publish_;
