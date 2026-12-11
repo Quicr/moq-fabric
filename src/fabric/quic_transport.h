@@ -151,6 +151,12 @@ namespace moq::fabric {
         bool Posted();
         void Post(std::function<void()> fn);
         void Run(std::function<void()> fn);
+        // fn runs on the packet thread once the loop has finished the send that follows
+        // this call. A call made from after_send waits for the send after that one:
+        // picoquic_close only schedules the datagram, and that callback is already
+        // past the send.
+        void AfterNextSend(std::function<void()> fn);
+        void DeliverAfterSend();
         std::shared_ptr<QuicConnection> Adopt(picoquic_cnx_t* cnx);
         void Release(uint64_t id);
 
@@ -180,6 +186,9 @@ namespace moq::fabric {
 
         std::mutex queue_mutex_;
         std::vector<std::function<void()>> queue_;
+        bool in_after_send_{ false };
+        std::vector<std::function<void()>> after_send_;
+        std::vector<std::function<void()>> after_send_deferred_;
         std::mutex connections_mutex_;
         std::vector<std::pair<uint64_t, std::shared_ptr<QuicConnection>>> connections_;
     };

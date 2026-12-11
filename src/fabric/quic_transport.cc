@@ -247,18 +247,60 @@ namespace moq::fabric {
 
     void QuicConnection::Close()
     {
-        Run([this] {
+        if (!endpoint_) {
+            return;
+        }
+
+        // picoquic_close only moves the connection to disconnecting. The loop writes
+        // that datagram after the callback which queued the close has returned, inside
+        // the same turn for a wake, and on the next turn when the close was queued
+        // from after_send. Disconnect joins the loop as soon as Close returns, and
+        // that join skips a send that has not happened yet. The peer then stays up
+        // until the idle timeout.
+        struct Flush
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool done{ false };
+        };
+        auto flush = std::make_shared<Flush>();
+        const bool inline_close = endpoint_->OnNetworkThread();
+        bool armed = false;
+
+        Run([this, flush, inline_close, &armed] {
             if (cnx_ == nullptr || closing_) {
                 return;
             }
             closing_ = true;
             picoquic_set_callback(cnx_, nullptr, nullptr);
             picoquic_close(cnx_, 0);
-            cnx_ = nullptr;
+            // Waiting here deadlocks: this thread is the one that would run after_send.
+            if (inline_close) {
+                cnx_ = nullptr;
+                return;
+            }
+            armed = true;
+            // The hook outlives this wait when the loop is slow. Keep the connection
+            // until it clears cnx_, so the callback does not touch a freed object.
+            auto self = shared_from_this();
+            endpoint_->AfterNextSend([self, flush] {
+                self->cnx_ = nullptr;
+                std::lock_guard lock(flush->mutex);
+                flush->done = true;
+                flush->cv.notify_one();
+            });
         });
-        if (endpoint_) {
-            endpoint_->Release(id_);
+
+        if (armed) {
+            std::unique_lock lock(flush->mutex);
+            const bool sent =
+              flush->cv.wait_for(lock, std::chrono::milliseconds(200), [&] { return flush->done; });
+            if (!sent) {
+                lock.unlock();
+                Run([this] { cnx_ = nullptr; });
+            }
         }
+        endpoint_->Release(id_);
     }
 
     void QuicConnection::StopEndpoint()
@@ -494,6 +536,35 @@ namespace moq::fabric {
         return !queue_.empty();
     }
 
+    void QuicEndpoint::AfterNextSend(std::function<void()> fn)
+    {
+        std::lock_guard lock(queue_mutex_);
+        if (in_after_send_) {
+            after_send_deferred_.push_back(std::move(fn));
+        }
+        else {
+            after_send_.push_back(std::move(fn));
+        }
+    }
+
+    void QuicEndpoint::DeliverAfterSend()
+    {
+        std::vector<std::function<void()>> hooks;
+        {
+            std::lock_guard lock(queue_mutex_);
+            hooks.swap(after_send_);
+        }
+        for (auto& hook : hooks) {
+            hook();
+        }
+        std::lock_guard lock(queue_mutex_);
+        in_after_send_ = false;
+        after_send_.insert(after_send_.end(),
+                           std::make_move_iterator(after_send_deferred_.begin()),
+                           std::make_move_iterator(after_send_deferred_.end()));
+        after_send_deferred_.clear();
+    }
+
     void QuicEndpoint::Run(std::function<void()> fn)
     {
         if (!active_) {
@@ -590,7 +661,16 @@ namespace moq::fabric {
 
         if (cb_mode == picoquic_packet_loop_wake_up || cb_mode == picoquic_packet_loop_after_receive ||
             cb_mode == picoquic_packet_loop_after_send || cb_mode == picoquic_packet_loop_time_check) {
+            if (cb_mode == picoquic_packet_loop_after_send) {
+                // Set before Drain, so a close queued from this callback waits for the
+                // send on the next turn. This turn's datagrams are already written.
+                std::lock_guard lock(endpoint->queue_mutex_);
+                endpoint->in_after_send_ = true;
+            }
             endpoint->Drain();
+            if (cb_mode == picoquic_packet_loop_after_send) {
+                endpoint->DeliverAfterSend();
+            }
             if (cb_mode == picoquic_packet_loop_time_check && callback_arg != nullptr && endpoint->Posted()) {
                 static_cast<packet_loop_time_check_arg_t*>(callback_arg)->delta_t = 0;
             }
