@@ -72,6 +72,27 @@ namespace moq::fabric {
     };
 
     /**
+     * @brief One MOQT scope, a domain in which track names are unique
+     *
+     * @details Construction from an integer is explicit, so a scope cannot be mistaken for a hash or
+     *      any other integer argument.
+     */
+    struct ScopeId
+    {
+        std::uint64_t value{ 0 };
+
+        constexpr ScopeId() = default;
+        constexpr explicit ScopeId(std::uint64_t id)
+          : value(id)
+        {
+        }
+
+        friend constexpr bool operator==(ScopeId lhs, ScopeId rhs) { return lhs.value == rhs.value; }
+        friend constexpr bool operator!=(ScopeId lhs, ScopeId rhs) { return lhs.value != rhs.value; }
+        friend constexpr bool operator<(ScopeId lhs, ScopeId rhs) { return lhs.value < rhs.value; }
+    };
+
+    /**
      * @brief Track identity carried by the fabric protocol
      *
      * @details The namespace is an ordered list of tuple values, the same shape MoQ uses, without

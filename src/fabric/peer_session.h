@@ -136,18 +136,18 @@ namespace moq::fabric {
                                                                  NodeIdValueType sub_node_id,
                                                                  uint8_t priority);
 
-        std::pair<SubscribeNodeSetId, bool> AddSubscribeSourceNode(std::uint64_t full_name_hash,
+        std::pair<SubscribeNodeSetId, bool> AddSubscribeSourceNode(TrackKey track,
                                                                    NodeIdValueType sub_node_id,
                                                                    uint8_t priority);
 
-        std::pair<bool, bool> RemoveSubscribeSourceNode(std::uint64_t full_name_hash, NodeIdValueType sub_node_id);
+        std::pair<bool, bool> RemoveSubscribeSourceNode(TrackKey track, NodeIdValueType sub_node_id);
 
         std::pair<bool, bool> RemovePeerSnsSourceNode(PeerSessionId in_peer_session_id,
                                                       SubscribeNodeSetId in_sns_id,
                                                       NodeIdValueType sub_node_id);
 
         /// Subscriber nodes currently named by the subscribe SNS for this track. Empty when there is none.
-        std::vector<NodeIdValueType> SubscribeSourceNodes(std::uint64_t full_name_hash) const;
+        std::vector<NodeIdValueType> SubscribeSourceNodes(TrackKey track) const;
 
         /// Egress SNS created for one ingress SNS. Empty when this session has none.
         std::optional<SubscribeNodeSet> FindPeerSns(PeerSessionId in_peer_session_id,
@@ -211,7 +211,7 @@ namespace moq::fabric {
         /// Fabric-session metric. Zero leaves the node metric unchanged.
         std::atomic<std::uint64_t> session_metric_{ 0 };
 
-        std::map<std::uint64_t, SubscribeNodeSet> sub_sns_;
+        std::map<TrackKey, SubscribeNodeSet> sub_sns_;
         std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, SubscribeNodeSet> peer_sns_;
         SubscribeNodeSetId last_sns_id_{ 0 };
 

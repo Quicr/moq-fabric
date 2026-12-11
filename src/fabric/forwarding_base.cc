@@ -193,8 +193,8 @@ namespace moq::fabric {
 
         if (auto streams = local_streams_.find(peer_session_id); streams != local_streams_.end()) {
             result.streams.reserve(streams->second.size());
-            for (const auto& [stream_id, track_hash] : streams->second) {
-                result.streams.push_back(DeliveredStream{ track_hash, stream_id });
+            for (const auto& [stream_id, track] : streams->second) {
+                result.streams.push_back(DeliveredStream{ track, stream_id });
             }
             local_streams_.erase(streams);
         }
@@ -202,7 +202,7 @@ namespace moq::fabric {
         return result;
     }
 
-    bool ForwardingBase::NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, std::uint64_t track_hash)
+    bool ForwardingBase::NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, TrackKey track)
     {
         std::lock_guard _(mutex_);
 
@@ -219,7 +219,7 @@ namespace moq::fabric {
             return false;
         }
 
-        local_streams_[session_id][stream_id] = track_hash;
+        local_streams_[session_id][stream_id] = track;
         return true;
     }
 
@@ -238,7 +238,7 @@ namespace moq::fabric {
 
     bool ForwardingBase::HasSubscribers(const SubscribeInfo& subscribe_info)
     {
-        auto it = subscribes_.find(subscribe_info.track.fullname_hash);
+        auto it = subscribes_.find(subscribe_info.track.Key());
         if (it != subscribes_.end()) {
             for (const auto& si : it->second) {
                 if (si.second.track.source_node_id != subscribe_info.track.source_node_id) {
@@ -255,7 +255,7 @@ namespace moq::fabric {
         std::lock_guard _(mutex_);
         ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
 
-        const auto hash = subscribe_info.track.fullname_hash;
+        const auto hash = subscribe_info.track.Key();
         const auto source = subscribe_info.track.source_node_id;
         const auto incoming_epoch = subscribe_info.details.epoch;
         const auto incoming = subscribe_info.details.seq;
@@ -301,7 +301,7 @@ namespace moq::fabric {
     {
         std::lock_guard _(mutex_);
 
-        const auto hash = subscribe_info.track.fullname_hash;
+        const auto hash = subscribe_info.track.Key();
         const auto source = subscribe_info.track.source_node_id;
         const auto track = subscribes_.find(hash);
         if (track == subscribes_.end() || !track->second.contains(source)) {
@@ -320,7 +320,7 @@ namespace moq::fabric {
     {
         std::lock_guard _(mutex_);
 
-        const auto hash = subscribe_info.track.fullname_hash;
+        const auto hash = subscribe_info.track.Key();
         const auto source = subscribe_info.track.source_node_id;
         const auto incoming_epoch = subscribe_info.details.epoch;
         const auto incoming = subscribe_info.details.seq;
@@ -390,37 +390,33 @@ namespace moq::fabric {
         ExpireSubscribeSequencesUnlocked(now);
     }
 
-    std::optional<std::uint16_t> ForwardingBase::StoredSequence(std::uint64_t track_fullname_hash,
-                                                               NodeIdValueType source)
+    std::optional<std::uint16_t> ForwardingBase::StoredSequence(TrackKey track, NodeIdValueType source)
     {
         std::lock_guard _(mutex_);
         ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
-        const auto mark = subscribe_seq_.find({ track_fullname_hash, source });
+        const auto mark = subscribe_seq_.find({ track, source });
         if (mark == subscribe_seq_.end()) {
             return std::nullopt;
         }
         return mark->second.seq;
     }
 
-    std::optional<std::uint16_t> ForwardingBase::StoredEpoch(std::uint64_t track_fullname_hash, NodeIdValueType source)
+    std::optional<std::uint16_t> ForwardingBase::StoredEpoch(TrackKey track, NodeIdValueType source)
     {
         std::lock_guard _(mutex_);
         ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::now());
 
-        const auto mark = subscribe_seq_.find({ track_fullname_hash, source });
+        const auto mark = subscribe_seq_.find({ track, source });
         if (mark == subscribe_seq_.end()) {
             return std::nullopt;
         }
         return mark->second.epoch;
     }
 
-    void ForwardingBase::SeedSequence(std::uint64_t track_fullname_hash,
-                                      NodeIdValueType source,
-                                      std::uint16_t seq,
-                                      std::uint16_t epoch)
+    void ForwardingBase::SeedSequence(TrackKey track, NodeIdValueType source, std::uint16_t seq, std::uint16_t epoch)
     {
         std::lock_guard _(mutex_);
-        auto& record = subscribe_seq_[{ track_fullname_hash, source }];
+        auto& record = subscribe_seq_[{ track, source }];
         record.epoch = epoch;
         record.seq = seq;
         record.withdrawn = false;
@@ -506,16 +502,19 @@ namespace moq::fabric {
         }
     }
 
-    std::optional<SubscribeInfo> ForwardingBase::GetSubscribe(uint64_t track_fullname_hash, NodeIdValueType src_node_id)
+    std::optional<SubscribeInfo> ForwardingBase::GetSubscribe(TrackKey track, NodeIdValueType src_node_id)
     {
         std::lock_guard _(mutex_);
 
-        auto it = subscribes_[track_fullname_hash].find(src_node_id);
-        if (it != subscribes_[track_fullname_hash].end()) {
-            return it->second;
+        const auto by_source = subscribes_.find(track);
+        if (by_source == subscribes_.end()) {
+            return std::nullopt;
         }
-
-        return std::nullopt;
+        const auto it = by_source->second.find(src_node_id);
+        if (it == by_source->second.end()) {
+            return std::nullopt;
+        }
+        return it->second;
     }
 
     std::vector<std::size_t> ForwardingBase::PrefixHashNamespaceTuples(const NameSpace& name_space)
@@ -534,37 +533,25 @@ namespace moq::fabric {
 
     void ForwardingBase::IndexAnnouncePrefix(const AnnounceInfo& announce_info)
     {
+        const auto scope_id = announce_info.track.scope_id;
         for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
-            auto it = prefix_lookup_announces_.find(prefix_hash);
-            if (it == prefix_lookup_announces_.end()) {
-                prefix_lookup_announces_.emplace(prefix_hash, std::set{ announce_info.track.fullname_hash });
-            } else if (auto s_it = it->second.find(announce_info.track.fullname_hash); s_it == it->second.end()) {
-                it->second.emplace(announce_info.track.fullname_hash);
-            }
+            prefix_lookup_announces_[{ scope_id, prefix_hash }].insert(announce_info.track.Key());
         }
     }
 
     void ForwardingBase::UnindexAnnouncePrefix(const AnnounceInfo& announce_info)
     {
-        std::vector<uint64_t> remove_prefix_hashes;
-
+        const auto scope_id = announce_info.track.scope_id;
         for (const auto& prefix_hash : PrefixHashNamespaceTuples(announce_info.track.name_space)) {
-            const auto prefix_lookup_it = prefix_lookup_announces_.find(prefix_hash);
+            const auto prefix_lookup_it = prefix_lookup_announces_.find({ scope_id, prefix_hash });
             if (prefix_lookup_it == prefix_lookup_announces_.end()) {
                 continue;
             }
 
-            if (auto s_it = prefix_lookup_it->second.find(announce_info.track.fullname_hash);
-                s_it != prefix_lookup_it->second.end()) {
-                prefix_lookup_it->second.erase(s_it);
-                if (prefix_lookup_it->second.empty()) {
-                    remove_prefix_hashes.push_back(prefix_hash);
-                }
+            prefix_lookup_it->second.erase(announce_info.track.Key());
+            if (prefix_lookup_it->second.empty()) {
+                prefix_lookup_announces_.erase(prefix_lookup_it);
             }
-        }
-
-        for (const auto prefix_hash : remove_prefix_hashes) {
-            prefix_lookup_announces_.erase(prefix_hash);
         }
     }
 
@@ -584,7 +571,7 @@ namespace moq::fabric {
 
         // Bit 0 of flags is the namespace. An empty track name has the same hash as that namespace.
         const uint8_t kind = AnnounceKind(announce_info);
-        const auto hash = announce_info.track.fullname_hash;
+        const auto hash = announce_info.track.Key();
         const auto source_id = announce_info.track.source_node_id;
         auto& by_source = announces_[hash];
         auto existing = by_source.find(source_id);
@@ -647,7 +634,7 @@ namespace moq::fabric {
         std::lock_guard _(mutex_);
 
         const uint8_t kind = AnnounceKind(announce_info);
-        const auto hash = announce_info.track.fullname_hash;
+        const auto hash = announce_info.track.Key();
         const auto source_id = announce_info.track.source_node_id;
         auto anno_it = announces_.find(hash);
         if (anno_it == announces_.end()) {
@@ -785,7 +772,8 @@ namespace moq::fabric {
         }
     }
 
-    std::set<NodeIdValueType> ForwardingBase::GetAnnounceIds(NameSpace name_space,
+    std::set<NodeIdValueType> ForwardingBase::GetAnnounceIds(ScopeId scope_id,
+                                                             NameSpace name_space,
                                                              std::vector<uint8_t> name,
                                                              bool exact)
     {
@@ -794,7 +782,7 @@ namespace moq::fabric {
 
         // Attempt to get a full match on namespace and/or namespace + name
         const auto th = TrackHash(name_space, name);
-        auto it = announces_.find(th.track_fullname_hash);
+        auto it = announces_.find(TrackKey{ scope_id, th.track_fullname_hash });
         if (it != announces_.end()) {
             for (const auto& a_info : it->second) {
                 announces_ids.emplace(a_info.first);
@@ -807,10 +795,10 @@ namespace moq::fabric {
         // prefix match
         const auto prefix_hashes = PrefixHashNamespaceTuples(name_space);
 
-        auto p_it = prefix_lookup_announces_.find(prefix_hashes.back());
+        auto p_it = prefix_lookup_announces_.find({ scope_id, prefix_hashes.back() });
         if (p_it != prefix_lookup_announces_.end()) {
-            for (auto f_hash : p_it->second) {
-                auto it = announces_.find(f_hash);
+            for (const auto& track : p_it->second) {
+                auto it = announces_.find(track);
                 if (it != announces_.end()) {
                     for (const auto& [nid, ai] : it->second) {
                         announces_ids.emplace(nid);
@@ -993,9 +981,10 @@ namespace moq::fabric {
             const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
-            out << "2 " << now << '\n';
+            out << "3 " << now << '\n';
             for (const auto& row : rows) {
-                out << row.track_hash << ' ' << row.epoch << ' ' << row.seq << '\n';
+                out << row.track.scope_id.value << ' ' << row.track.fullname_hash << ' ' << row.epoch << ' ' << row.seq
+                    << '\n';
             }
             out.close();
             if (!out) {
@@ -1022,7 +1011,7 @@ namespace moq::fabric {
         int version = 0;
         long long stamp = 0;
         in >> version >> stamp;
-        if (!in || (version != 1 && version != 2) || stamp <= 0) {
+        if (!in || version < 1 || version > 3 || stamp <= 0) {
             return {};
         }
         // The saved counter is still the last epoch and sequence this source sent, however old the file is.
@@ -1037,17 +1026,20 @@ namespace moq::fabric {
                 if (seq > 65535) {
                     continue;
                 }
-                rows.push_back(SavedSubscribeSequence{ hash, 0, static_cast<std::uint16_t>(seq) });
+                rows.push_back(
+                  SavedSubscribeSequence{ TrackKey{ ScopeId{}, hash }, 0, static_cast<std::uint16_t>(seq) });
             }
             return rows;
         }
 
-        while (in >> hash >> epoch >> seq) {
+        std::uint64_t scope_id = 0;
+        while ((version == 2 || in >> scope_id) && in >> hash >> epoch >> seq) {
             if (epoch > 65535 || seq > 65535) {
                 continue;
             }
-            rows.push_back(
-              SavedSubscribeSequence{ hash, static_cast<std::uint16_t>(epoch), static_cast<std::uint16_t>(seq) });
+            rows.push_back(SavedSubscribeSequence{ TrackKey{ ScopeId{ scope_id }, hash },
+                                                   static_cast<std::uint16_t>(epoch),
+                                                   static_cast<std::uint16_t>(seq) });
         }
         return rows;
     }
