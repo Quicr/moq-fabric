@@ -19,7 +19,6 @@ picoquic_init_transport_parameters(picoquic_tp_t* tp);
 
 namespace moq::fabric {
     namespace {
-        constexpr char kAlpn[] = "moq-fabric";
         // Longer than the integration tests wait for a fallback subgroup. A quiet
         // Windows socket must not idle the via out before that send is drained.
         constexpr uint64_t kIdleTimeoutMs = 20000;
@@ -420,13 +419,15 @@ namespace moq::fabric {
                     // Drop our callback before the session can release this object.
                     // picoquic reports application close while the connection is still
                     // in the context, then reports close again when it deletes it.
+                    uint64_t peer_error = 0;
                     if (cnx_ != nullptr) {
+                        peer_error = picoquic_get_remote_error(cnx_);
                         picoquic_set_callback(cnx_, nullptr, nullptr);
                         cnx_ = nullptr;
                     }
                     auto self = shared_from_this();
                     if (handlers.on_closed) {
-                        handlers.on_closed();
+                        handlers.on_closed(peer_error);
                     }
                     if (endpoint_) {
                         endpoint_->Release(id_);
@@ -444,7 +445,8 @@ namespace moq::fabric {
                                std::string key_file,
                                uint16_t port,
                                bool server,
-                               AcceptFn on_accept)
+                               AcceptFn on_accept,
+                               const std::string& alpn)
       : cert_file_(std::move(cert_file))
       , key_file_(std::move(key_file))
       , port_(port)
@@ -461,7 +463,7 @@ namespace moq::fabric {
                                 cert_file_.empty() ? nullptr : cert_file_.c_str(),
                                 key_file_.empty() ? nullptr : key_file_.c_str(),
                                 nullptr,
-                                kAlpn,
+                                alpn.c_str(),
                                 server_ ? &QuicEndpoint::ServerCallback : nullptr,
                                 server_ ? this : nullptr,
                                 nullptr,
@@ -492,10 +494,11 @@ namespace moq::fabric {
     std::shared_ptr<QuicEndpoint> QuicEndpoint::Listen(const std::string& cert_file,
                                                        const std::string& key_file,
                                                        uint16_t port,
-                                                       AcceptFn on_accept)
+                                                       AcceptFn on_accept,
+                                                       const std::string& alpn)
     {
         auto endpoint =
-          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept)));
+          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept), alpn));
         endpoint->StartThread();
         return endpoint;
     }
@@ -723,9 +726,10 @@ namespace moq::fabric {
                                                        const std::string& key_file,
                                                        const std::string& host,
                                                        uint16_t port,
-                                                       QuicConnection::Handlers handlers)
+                                                       QuicConnection::Handlers handlers,
+                                                       const std::string& alpn)
     {
-        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}));
+        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}, alpn));
         endpoint->StartThread();
 
         sockaddr_storage address{};
@@ -745,7 +749,7 @@ namespace moq::fabric {
                                                       picoquic_current_time(),
                                                       0,
                                                       sni,
-                                                      kAlpn,
+                                                      alpn.c_str(),
                                                       1);
             if (cnx == nullptr) {
                 return;

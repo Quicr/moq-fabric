@@ -11,6 +11,7 @@
 
 #include <moq/fabric/peer_manager.h>
 
+#include "fabric/messages/connect.h"
 #include "fabric/messages/connect_response.h"
 #include "fabric/quic_transport.h"
 
@@ -860,6 +861,14 @@ namespace {
         return info;
     }
 
+    std::vector<uint8_t> ConnectBytes(const std::string& contact)
+    {
+        Connect connect;
+        connect.mode = PeerMode::kBoth;
+        connect.node_info = RawNodeInfo(contact);
+        return connect.Serialize();
+    }
+
     std::vector<uint8_t> ConnectOkBytes(const std::string& contact)
     {
         ConnectResponse response;
@@ -897,10 +906,11 @@ namespace {
                 }
                 cv_.notify_all();
             };
-            handlers.on_closed = [this] {
+            handlers.on_closed = [this](uint64_t peer_error) {
                 {
                     std::lock_guard lock(mu_);
                     closed_ = true;
+                    peer_error_ = peer_error;
                 }
                 cv_.notify_all();
             };
@@ -913,12 +923,47 @@ namespace {
             return cv_.wait_for(lock, timeout, [&] { return closed_; });
         }
 
+        uint64_t PeerError()
+        {
+            std::lock_guard lock(mu_);
+            return peer_error_;
+        }
+
       private:
         std::mutex mu_;
         std::condition_variable cv_;
         std::vector<uint8_t> received_;
         bool answered_{ false };
         bool closed_{ false };
+        uint64_t peer_error_{ 0 };
+    };
+
+    class RawDialer
+    {
+      public:
+        RawDialer(const TestIdentity& identity, uint16_t port, std::vector<uint8_t> connect, const std::string& alpn)
+        {
+            auto handlers = control.Handlers({});
+            handlers.on_ready = [this, connect = std::move(connect)] {
+                const auto stream = connection_->OpenBidirectional(0);
+                connection_->Send(stream->id, connect, false);
+            };
+            connection_ =
+              QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, std::move(handlers), alpn);
+            connection_->Start();
+        }
+
+        ~RawDialer()
+        {
+            connection_->SetHandlers({});
+            connection_->Close();
+            connection_->StopEndpoint();
+        }
+
+        RawControl control;
+
+      private:
+        std::shared_ptr<QuicConnection> connection_;
     };
 
     class RawListener
@@ -1731,4 +1776,18 @@ TEST_CASE("A relay drops a peer that answers CONNECT with an error")
 
     CHECK(dialer.WaitIdentifiedPeer("raw-ok", kWait));
     CHECK(refusing.control.WaitClosed(kWait));
+}
+
+TEST_CASE("A relay refuses a dialer that offers a different ALPN")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer current(identity, listener.port(), ConnectBytes("raw-current"), kAlpn);
+    CHECK(listener.WaitIdentifiedPeer("raw-current", kWait));
+
+    RawDialer released(identity, listener.port(), ConnectBytes("raw-released"), "moq-fabric");
+    REQUIRE(released.control.WaitClosed(kWait));
+    CHECK_EQ(released.control.PeerError(), kAlpnMismatch);
+    CHECK_FALSE(listener.HasIdentifiedPeer("raw-released"));
 }

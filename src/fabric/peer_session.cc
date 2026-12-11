@@ -69,8 +69,12 @@ namespace moq::fabric {
                 self->OnReady();
             }
         };
-        handlers.on_closed = [weak] {
+        handlers.on_closed = [weak](uint64_t peer_error) {
             if (auto self = weak.lock()) {
+                if (peer_error == kAlpnMismatch) {
+                    SPDLOG_LOGGER_WARN(
+                      self->config_.logger, "Peer conn_id {} does not support ALPN {}", self->GetSessionId(), kAlpn);
+                }
                 self->OnTransportClosed();
             }
         };
@@ -598,7 +602,6 @@ namespace moq::fabric {
             auto bytes = std::span<uint8_t>{ cursor_it, cursor_it + kCommonHeadersSize };
             cursor_it += kCommonHeadersSize;
 
-            // TODO(tievens): Implement version checking and error handling
             auto version = bytes.front();
             auto type = ValueOf<uint16_t>({ bytes.begin() + 1, bytes.begin() + 3 });
             auto data_len = ValueOf<uint32_t>({ bytes.begin() + 3, bytes.begin() + 7 });
