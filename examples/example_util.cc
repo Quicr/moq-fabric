@@ -152,7 +152,7 @@ namespace moq::fabric::examples {
             case ExampleKind::kProducer:
                 return "moq_fabric_producer --cert FILE --key FILE --peer HOST:PORT\n"
                        "                     [--node-id ID] [--listen PORT]\n"
-                       "                     [--namespace TEXT] [--track TEXT]\n"
+                       "                     [--namespace TEXT] [--track TEXT] [--scope N]\n"
                        "                     [--interval-ms N] [--payload TEXT]\n"
                        "\n"
                        "Dials a relay as a stub, announces one track, and sends a datagram each time\n"
@@ -165,12 +165,13 @@ namespace moq::fabric::examples {
                        "  --listen PORT       UDP port (default 33450). The relay should not dial this port.\n"
                        "  --namespace TEXT    Track namespace tuple (default demo)\n"
                        "  --track TEXT        Track name (default object)\n"
+                       "  --scope N          Scope ID of the track (default 0)\n"
                        "  --interval-ms N     Milliseconds between later objects (default 1000)\n"
                        "  --payload TEXT      Object text. A sequence number is appended (default hello)\n";
             case ExampleKind::kSubscriber:
                 return "moq_fabric_subscriber --cert FILE --key FILE --peer HOST:PORT\n"
                        "                       [--node-id ID] [--listen PORT]\n"
-                       "                       [--namespace TEXT] [--track TEXT]\n"
+                       "                       [--namespace TEXT] [--track TEXT] [--scope N]\n"
                        "\n"
                        "Dials a relay as a stub and subscribes to one track. Object bytes are printed\n"
                        "as they arrive from a producer.\n"
@@ -181,7 +182,8 @@ namespace moq::fabric::examples {
                        "  --node-id ID      Label hashed as this node's id (default subscriber)\n"
                        "  --listen PORT     UDP port (default 33451). The relay should not dial this port.\n"
                        "  --namespace TEXT  Track namespace tuple (default demo)\n"
-                       "  --track TEXT      Track name (default object)\n";
+                       "  --track TEXT      Track name (default object)\n"
+                       "  --scope N        Scope ID of the track (default 0)\n";
         }
         return {};
     }
@@ -236,6 +238,23 @@ namespace moq::fabric::examples {
                     throw std::runtime_error("--track is not used by moq_fabric_relay");
                 }
                 options.track = NeedValue(i, argc, argv, "--track");
+            } else if (arg == "--scope") {
+                if (kind == ExampleKind::kRelay) {
+                    throw std::runtime_error("--scope is not used by moq_fabric_relay");
+                }
+                const auto text = NeedValue(i, argc, argv, "--scope");
+                if (text.empty() || text[0] < '0' || text[0] > '9') {
+                    throw std::runtime_error("--scope is not a number");
+                }
+                std::size_t used = 0;
+                try {
+                    options.scope_id = std::stoull(text, &used, 10);
+                } catch (const std::exception&) {
+                    throw std::runtime_error("--scope is not a number");
+                }
+                if (used != text.size()) {
+                    throw std::runtime_error("--scope is not a number");
+                }
             } else if (arg == "--interval-ms") {
                 if (kind != ExampleKind::kProducer) {
                     throw std::runtime_error("--interval-ms is only for moq_fabric_producer");
@@ -372,22 +391,23 @@ namespace moq::fabric::examples {
         return config;
     }
 
-    TrackName MakeTrack(const std::string& name_space, const std::string& track)
+    TrackName MakeTrack(const std::string& name_space, const std::string& track, std::uint64_t scope_id)
     {
         TrackName name;
         name.name_space.push_back({ name_space.begin(), name_space.end() });
         name.name.assign(track.begin(), track.end());
+        name.scope_id = ScopeId{ scope_id };
         return name;
     }
 
     std::string FormatTrack(const TrackName& name)
     {
-        std::string text;
-        for (const auto& part : name.name_space) {
-            if (!text.empty()) {
+        std::string text = std::to_string(name.scope_id.value) + ":";
+        for (std::size_t i = 0; i < name.name_space.size(); ++i) {
+            if (i != 0) {
                 text.push_back('/');
             }
-            text.append(part.begin(), part.end());
+            text.append(name.name_space[i].begin(), name.name_space[i].end());
         }
         text.push_back('/');
         text.append(name.name.begin(), name.name.end());

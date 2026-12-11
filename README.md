@@ -22,7 +22,7 @@ Methods the application calls:
 - `Subscribe` / `UpdateSubscribe` / `Unsubscribe` express interest
 - `SendData` / `EndSubgroup` forward objects
 - `HasSubscribers` reports whether any peer still wants a track
-- `HashTrack` returns the full-name hash used by the calls above
+- `HashTrack` returns the full-name hash used by the calls above. Those calls also take the scope ID that `TrackName::scope_id` names.
 - `AddPeer` / `RemovePeer` / `RestartPeer` dial, drop, or reconnect a peer after startup
 - `SetPeerMetric` sets the cost advertised on one peering session when that cost is above `Config::node_metric` (default `100`)
 - `Peers` returns each accepted and dialed session, including smoothed RTT, metrics, subscribe and publish counts, and open streams

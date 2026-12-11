@@ -266,12 +266,23 @@ for (const auto& peer : peers.Peers()) {
 
 A track name has the same shape as a MoQ full track name: an ordered list of namespace tuples, then a name. Bytes are opaque. A namespace-only announcement leaves `name` empty.
 
+`scope_id` names one MOQT scope, a domain in which track names are unique. Two scopes can use the same namespace and name for two different tracks. A scope keeps its announcements, subscribes, and objects to itself. A namespace prefix matches only inside one scope. The default is scope 0.
+
 ```cpp
+struct ScopeId {
+    std::uint64_t value{ 0 };
+    constexpr ScopeId() = default;
+    constexpr explicit ScopeId(std::uint64_t id);
+};
+
 struct TrackName {
     std::vector<std::vector<uint8_t>> name_space;
     std::vector<uint8_t> name;
+    ScopeId scope_id;
 };
 ```
+
+`ScopeId` converts from an integer only when written out, as in `ScopeId{ 7 }`, and it does not convert back. A scope therefore cannot land in a hash or group parameter by mistake. Read `value` to log or store it.
 
 ```cpp
 moq::fabric::TrackName MakeTrack(std::string_view name_space, std::string_view track)
@@ -286,7 +297,7 @@ const auto camera = MakeTrack("demo", "camera-1");
 const auto track_hash = moq::fabric::PeerManager::HashTrack(camera);
 ```
 
-`HashTrack` is the full-name hash used by `SendData`, `Unsubscribe`, `HasSubscribers`, and the delegate. The namespace hash is CityHash64 of the first tuple. Each following value is CityHash64 of the previous hash, written as 8 big-endian bytes, followed by the next tuple. An empty namespace hashes as CityHash64 of zero bytes. The name hash is CityHash64 of the name bytes. An empty name hashes as CityHash64 of zero bytes. Those two values are then combined. A namespace of one tuple is CityHash64 of that tuple, which matches LAPS with libquicr. Call `HashTrack` rather than recomputing it.
+`HashTrack` is the full-name hash used by `SendData`, `Unsubscribe`, `HasSubscribers`, and the delegate. It does not include `scope_id`, so those calls and callbacks also carry the scope. The namespace hash is CityHash64 of the first tuple. Each following value is CityHash64 of the previous hash, written as 8 big-endian bytes, followed by the next tuple. An empty namespace hashes as CityHash64 of zero bytes. The name hash is CityHash64 of the name bytes. An empty name hashes as CityHash64 of zero bytes. Those two values are then combined. A namespace of one tuple is CityHash64 of that tuple, which matches LAPS with libquicr. Call `HashTrack` rather than recomputing it.
 
 A namespace may contain more than one tuple. Order is significant.
 
@@ -335,8 +346,8 @@ struct SubscribeParams {
 
 void Subscribe(const TrackName& name, const SubscribeParams& params);
 void UpdateSubscribe(const TrackName& name, const SubscribeParams& params);
-void Unsubscribe(std::uint64_t track_hash);
-bool HasSubscribers(std::uint64_t track_hash) const;
+void Unsubscribe(ScopeId scope_id, std::uint64_t track_hash);
+bool HasSubscribers(ScopeId scope_id, std::uint64_t track_hash) const;
 ```
 
 | Field | Meaning |
@@ -366,16 +377,16 @@ params.new_group_request_id = 7;
 peers.UpdateSubscribe(camera, params);
 ```
 
-`Unsubscribe` withdraws this node's subscribe. It does nothing when this node has no subscribe for that hash.
+`Unsubscribe` withdraws this node's subscribe. It does nothing when this node has no subscribe for that scope and hash.
 
 ```cpp
-peers.Unsubscribe(moq::fabric::PeerManager::HashTrack(camera));
+peers.Unsubscribe(camera.scope_id, moq::fabric::PeerManager::HashTrack(camera));
 ```
 
-`HasSubscribers` is true when the forwarding table still has at least one peer path for that full-name hash. A local `Subscribe` does not make it true. It becomes true on the node that is asked to publish, after a remote subscribe has been attached to a peer.
+`HasSubscribers` is true when the forwarding table still has at least one peer path for that scope and full-name hash. A local `Subscribe` does not make it true. It becomes true on the node that is asked to publish, after a remote subscribe has been attached to a peer.
 
 ```cpp
-if (peers.HasSubscribers(track_hash)) {
+if (peers.HasSubscribers(camera.scope_id, track_hash)) {
     // At least one peer still wants objects for this track.
 }
 ```
@@ -392,7 +403,8 @@ enum class DataType : uint8_t {
     kFetchExistingStream,
 };
 
-void SendData(std::uint64_t track_hash,
+void SendData(ScopeId scope_id,
+              std::uint64_t track_hash,
               uint8_t priority,
               uint32_t ttl_ms,
               DataType type,
@@ -400,13 +412,14 @@ void SendData(std::uint64_t track_hash,
               uint64_t subgroup_id,
               std::shared_ptr<const std::vector<uint8_t>> data);
 
-void EndSubgroup(std::uint64_t track_hash,
+void EndSubgroup(ScopeId scope_id,
+                 std::uint64_t track_hash,
                  uint64_t group_id,
                  uint64_t subgroup_id,
                  bool reset = false);
 ```
 
-`SendData` fans the object out to every peer subscribed to `track_hash`. With no subscribers the call does nothing. `data` must be non-null. The bytes are the object payload. The library adds the fabric header.
+`SendData` fans the object out to every peer subscribed to `track_hash` in `scope_id`. With no subscribers the call does nothing. `data` must be non-null. The bytes are the object payload. The library adds the fabric header.
 
 `SendData` acts on three types:
 
@@ -428,7 +441,8 @@ Datagram:
 auto payload = std::make_shared<std::vector<uint8_t>>(
     std::vector<uint8_t>{ 'p', 'e', 'e', 'r' });
 
-peers.SendData(track_hash,
+peers.SendData(camera.scope_id,
+               track_hash,
                /*priority=*/10,
                /*ttl_ms=*/1000,
                moq::fabric::DataType::kDatagram,
@@ -446,18 +460,19 @@ constexpr uint64_t kSubgroup = 0;
 auto first = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{ 0x01 });
 auto rest = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{ 0x02, 0x03 });
 
-peers.SendData(track_hash, 10, 1000, moq::fabric::DataType::kNewStream, kGroup, kSubgroup, first);
-peers.SendData(track_hash, 10, 1000, moq::fabric::DataType::kExistingStream, kGroup, kSubgroup, rest);
-peers.EndSubgroup(track_hash, kGroup, kSubgroup, /*reset=*/false);
+const auto scope = camera.scope_id;
+peers.SendData(scope, track_hash, 10, 1000, moq::fabric::DataType::kNewStream, kGroup, kSubgroup, first);
+peers.SendData(scope, track_hash, 10, 1000, moq::fabric::DataType::kExistingStream, kGroup, kSubgroup, rest);
+peers.EndSubgroup(scope, track_hash, kGroup, kSubgroup, /*reset=*/false);
 ```
 
 Reset a subgroup the receiver should discard:
 
 ```cpp
-peers.EndSubgroup(track_hash, kGroup, kSubgroup, /*reset=*/true);
+peers.EndSubgroup(scope, track_hash, kGroup, kSubgroup, /*reset=*/true);
 ```
 
-The subscriber receives payload bytes in `Delegate::OnPeerData`. `session_id` is the ingress peering session. A QUIC stream id is unique only on that session. For a datagram, `is_new_stream` is false and `stream_id` is empty. For a stream object, `stream_id` is set and `is_new_stream` is true on the first object of that QUIC stream. `OnPeerStreamClosed` follows when the peer closes that stream. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
+The subscriber receives payload bytes in `Delegate::OnPeerData`, with the scope and full-name hash of the track. `session_id` is the ingress peering session. A QUIC stream id is unique only on that session. For a datagram, `is_new_stream` is false and `stream_id` is empty. For a stream object, `stream_id` is set and `is_new_stream` is true on the first object of that QUIC stream. `OnPeerStreamClosed` follows when the peer closes that stream. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
 ## Delegate
 
@@ -470,20 +485,23 @@ class Delegate {
                              std::uint64_t track_hash,
                              const SubscribeParams& params);
 
-    virtual void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain);
+    virtual void OnPeerUnsubscribe(ScopeId scope_id, std::uint64_t track_hash, bool subscribers_remain);
 
-    virtual void OnPeerNamespace(const std::vector<std::vector<uint8_t>>& name_space,
+    virtual void OnPeerNamespace(ScopeId scope_id,
+                                 const std::vector<std::vector<uint8_t>>& name_space,
                                  Encoding encoding,
                                  bool withdrawn);
     virtual void OnPeerTrack(const TrackName& name, Encoding encoding, bool withdrawn);
 
     virtual void OnPeerData(std::uint64_t session_id,
-                        std::uint64_t track_hash,
-                        bool is_new_stream,
-                        std::optional<std::uint64_t> stream_id,
-                        std::shared_ptr<const std::vector<uint8_t>> data);
+                            ScopeId scope_id,
+                            std::uint64_t track_hash,
+                            bool is_new_stream,
+                            std::optional<std::uint64_t> stream_id,
+                            std::shared_ptr<const std::vector<uint8_t>> data);
 
     virtual void OnPeerStreamClosed(std::uint64_t session_id,
+                                    ScopeId scope_id,
                                     std::uint64_t track_hash,
                                     std::uint64_t stream_id,
                                     bool reset);
@@ -495,9 +513,11 @@ class Delegate {
 
 Every method has an empty default. Override the ones the application handles.
 
+Callbacks report every scope. An application that serves one scope checks `scope_id` or `name.scope_id`.
+
 | Callback | When it runs |
 | --- | --- |
-| `OnPeerSubscribe` | A peer subscribed to `name`. `track_hash` is the value to pass to `SendData` and `HasSubscribers`. Also runs when a local announce matches a subscribe already known. |
+| `OnPeerSubscribe` | A peer subscribed to `name`. Pass `name.scope_id` and `track_hash` to `SendData` and `HasSubscribers`. Also runs when a local announce matches a subscribe already known. |
 | `OnPeerUnsubscribe` | That peered subscribe was withdrawn. `subscribers_remain` is true when some other peer still wants the track. |
 | `OnPeerNamespace` | A peer announced or withdrew a namespace. `encoding` is the publisher's MoQT draft. `withdrawn` is true on withdraw. |
 | `OnPeerTrack` | A peer announced or withdrew one track. `encoding` is the publisher's MoQT draft. |
@@ -506,7 +526,7 @@ Every method has an empty default. Override the ones the application handles.
 | `OnPeerUp` | An outbound or accepted session finished its handshake. `session_id` identifies that QUIC connection. |
 | `OnPeerDown` | That session disconnected. Subscriptions learned only through it are withdrawn. |
 
-`OnPeerData` is delivered only for a full-name hash this node has subscribed to.
+`OnPeerData` is delivered only for a scope and full-name hash this node has subscribed to.
 
 ```cpp
 class RelayApp : public moq::fabric::Delegate {
@@ -516,16 +536,17 @@ class RelayApp : public moq::fabric::Delegate {
     {
     }
 
-    void OnPeerSubscribe(const moq::fabric::TrackName&,
-                     std::uint64_t track_hash,
-                     const moq::fabric::SubscribeParams& params) override
+    void OnPeerSubscribe(const moq::fabric::TrackName& name,
+                         std::uint64_t track_hash,
+                         const moq::fabric::SubscribeParams& params) override
     {
-        if (!publishes(track_hash)) {
+        if (!publishes(name.scope_id, track_hash)) {
             return;
         }
 
-        auto payload = std::make_shared<std::vector<uint8_t>>(current_object(track_hash));
-        peers_.SendData(track_hash,
+        auto payload = std::make_shared<std::vector<uint8_t>>(current_object(name.scope_id, track_hash));
+        peers_.SendData(name.scope_id,
+                        track_hash,
                         params.priority,
                         1000,
                         moq::fabric::DataType::kDatagram,
@@ -534,20 +555,21 @@ class RelayApp : public moq::fabric::Delegate {
                         std::move(payload));
     }
 
-    void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain) override
+    void OnPeerUnsubscribe(moq::fabric::ScopeId scope_id, std::uint64_t track_hash, bool subscribers_remain) override
     {
         if (!subscribers_remain) {
-            stop_publishing(track_hash);
+            stop_publishing(scope_id, track_hash);
         }
     }
 
     void OnPeerData(std::uint64_t session_id,
-                std::uint64_t track_hash,
-                bool is_new_stream,
-                std::optional<std::uint64_t> stream_id,
-                std::shared_ptr<const std::vector<uint8_t>> data) override
+                    moq::fabric::ScopeId scope_id,
+                    std::uint64_t track_hash,
+                    bool is_new_stream,
+                    std::optional<std::uint64_t> stream_id,
+                    std::shared_ptr<const std::vector<uint8_t>> data) override
     {
-        deliver_to_local_subscriber(session_id, track_hash, is_new_stream, stream_id, data);
+        deliver_to_local_subscriber(session_id, scope_id, track_hash, is_new_stream, stream_id, data);
     }
 
     void OnPeerUp(std::uint64_t session_id) override { note_session(session_id, true); }
@@ -556,10 +578,11 @@ class RelayApp : public moq::fabric::Delegate {
   private:
     moq::fabric::PeerManager& peers_;
 
-    bool publishes(std::uint64_t) const;
-    std::vector<uint8_t> current_object(std::uint64_t) const;
-    void stop_publishing(std::uint64_t);
+    bool publishes(moq::fabric::ScopeId, std::uint64_t) const;
+    std::vector<uint8_t> current_object(moq::fabric::ScopeId, std::uint64_t) const;
+    void stop_publishing(moq::fabric::ScopeId, std::uint64_t);
     void deliver_to_local_subscriber(std::uint64_t,
+                                     moq::fabric::ScopeId,
                                      std::uint64_t,
                                      bool,
                                      std::optional<std::uint64_t>,
@@ -593,17 +616,17 @@ class Publisher : public moq::fabric::Delegate {
     {
     }
 
-    void OnPeerSubscribe(const moq::fabric::TrackName&,
-                     std::uint64_t track_hash,
-                     const moq::fabric::SubscribeParams&) override
+    void OnPeerSubscribe(const moq::fabric::TrackName& name,
+                         std::uint64_t track_hash,
+                         const moq::fabric::SubscribeParams&) override
     {
-        if (track_hash != track_hash_) {
+        if (name.scope_id != moq::fabric::ScopeId{} || track_hash != track_hash_) {
             return;
         }
 
         auto payload = std::make_shared<std::vector<uint8_t>>(
             std::vector<uint8_t>{ 'p', 'e', 'e', 'r' });
-        peers_.SendData(track_hash, 10, 1000, moq::fabric::DataType::kDatagram, 1, 0, std::move(payload));
+        peers_.SendData(name.scope_id, track_hash, 10, 1000, moq::fabric::DataType::kDatagram, 1, 0, std::move(payload));
     }
 
   private:
@@ -675,6 +698,7 @@ The integration cases live in `moq_fabric_test`:
 - two edge relays peer and exchange a publish, a subscribe, and one datagram in each direction
 - three relays in a chain, the middle one a via, exchange publishes and subscribes in both directions
 - a stub dials an edge, a second edge dials that parent, and the stub and the far edge exchange publishes and subscribes
+- two scopes publish the same name through a via, and each subscriber receives only its own scope's objects
 
 ```sh
 cmake --build build --target moq_fabric_test

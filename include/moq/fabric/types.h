@@ -97,11 +97,13 @@ namespace moq::fabric {
      *
      * @details The namespace is an ordered list of tuple values, the same shape MoQ uses, without
      *      depending on a MoQ session. `name` is empty when the announcement is namespace-only.
+     *      Two scopes can use the same namespace and name for two different tracks.
      */
     struct TrackName
     {
         std::vector<std::vector<uint8_t>> name_space;
         std::vector<uint8_t> name;
+        ScopeId scope_id;
     };
 
     /**
@@ -169,20 +171,24 @@ namespace moq::fabric {
         /**
          * @brief A peered subscribe was withdrawn
          *
+         * @param scope_id            Scope of the track
          * @param track_hash           Full track name hash
          * @param subscribers_remain   True when some other peer still subscribes to the track
          */
-        virtual void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain)
+        virtual void OnPeerUnsubscribe(ScopeId scope_id, std::uint64_t track_hash, bool subscribers_remain)
         {
+            (void)scope_id;
             (void)track_hash;
             (void)subscribers_remain;
         }
 
         /// A peer announced or withdrew a namespace. `encoding` is the publisher's object draft.
-        virtual void OnPeerNamespace(const std::vector<std::vector<uint8_t>>& name_space,
+        virtual void OnPeerNamespace(ScopeId scope_id,
+                                     const std::vector<std::vector<uint8_t>>& name_space,
                                      Encoding encoding,
                                      bool withdrawn)
         {
+            (void)scope_id;
             (void)name_space;
             (void)encoding;
             (void)withdrawn;
@@ -199,12 +205,14 @@ namespace moq::fabric {
         /// Object bytes from a peer for a name this node subscribed to.
         /// `session_id` is the ingress peering session. A QUIC stream id is unique only on that session.
         virtual void OnPeerData(std::uint64_t session_id,
+                                ScopeId scope_id,
                                 std::uint64_t track_hash,
                                 bool is_new_stream,
                                 std::optional<std::uint64_t> stream_id,
                                 std::shared_ptr<const std::vector<uint8_t>> data)
         {
             (void)session_id;
+            (void)scope_id;
             (void)track_hash;
             (void)is_new_stream;
             (void)stream_id;
@@ -215,11 +223,13 @@ namespace moq::fabric {
         /// `session_id` is the ingress peering session. A purged session reports `reset` because the
         /// QUIC stream will not close on its own.
         virtual void OnPeerStreamClosed(std::uint64_t session_id,
+                                        ScopeId scope_id,
                                         std::uint64_t track_hash,
                                         std::uint64_t stream_id,
                                         bool reset)
         {
             (void)session_id;
+            (void)scope_id;
             (void)track_hash;
             (void)stream_id;
             (void)reset;
