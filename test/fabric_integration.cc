@@ -11,6 +11,10 @@
 
 #include <moq/fabric/peer_manager.h>
 
+#include "fabric/messages/connect.h"
+#include "fabric/messages/connect_response.h"
+#include "fabric/quic_transport.h"
+
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
@@ -271,12 +275,38 @@ namespace {
         return port;
     }
 
-    TrackName MakeTrack(std::string_view name_space, std::string_view track)
+    TrackName MakeTrack(std::string_view name_space, std::string_view track, std::uint64_t scope_id = 0)
     {
         TrackName name;
         name.name_space.push_back({ name_space.begin(), name_space.end() });
         name.name.assign(track.begin(), track.end());
+        name.scope_id = ScopeId{ scope_id };
         return name;
+    }
+
+    // A bare hash converts to scope 0, so single-scope tests pass the hash alone.
+    struct TrackId
+    {
+        TrackId(std::uint64_t hash)
+          : hash(hash)
+        {
+        }
+
+        TrackId(ScopeId scope, std::uint64_t hash)
+          : scope(scope)
+          , hash(hash)
+        {
+        }
+
+        ScopeId scope;
+        std::uint64_t hash{ 0 };
+
+        friend std::strong_ordering operator<=>(const TrackId&, const TrackId&) = default;
+    };
+
+    TrackId IdOf(const TrackName& name)
+    {
+        return { name.scope_id, PeerManager::HashTrack(name) };
     }
 
     std::vector<uint8_t> Bytes(std::string_view text)
@@ -286,7 +316,7 @@ namespace {
 
     bool SameTrack(const TrackName& left, const TrackName& right)
     {
-        return left.name == right.name && left.name_space == right.name_space;
+        return left.scope_id == right.scope_id && left.name == right.name && left.name_space == right.name_space;
     }
 
     std::string BytesAsText(const std::vector<uint8_t>& bytes)
@@ -398,13 +428,19 @@ namespace {
 
         void Publish(const TrackName& name, std::vector<uint8_t> payload)
         {
-            const auto hash = PeerManager::HashTrack(name);
             {
                 std::lock_guard lock(app_.mu);
-                app_.published[hash] = std::move(payload);
+                app_.published[IdOf(name)] = std::move(payload);
             }
             node_->Announce(name, Announcement::kTrack, Encoding::kMoqt18);
         }
+
+        void PublishNamespace(const TrackName& name)
+        {
+            node_->Announce(name, Announcement::kNamespace, Encoding::kMoqt18);
+        }
+
+        void WithdrawNamespace(const TrackName& name) { node_->Withdraw(name, Announcement::kNamespace); }
 
         void Subscribe(const TrackName& name)
         {
@@ -433,36 +469,54 @@ namespace {
             return app_.cv.wait_for(lock, timeout, [&] { return app_.HasTrack(name); });
         }
 
-        bool WaitPayload(std::uint64_t track_hash, std::chrono::milliseconds timeout)
+        bool HasNamespace(const TrackName& name)
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.HasNamespace(name);
+        }
+
+        bool WaitNamespace(const TrackName& name, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
-            return app_.cv.wait_for(lock, timeout, [&] { return app_.received.contains(track_hash); });
+            return app_.cv.wait_for(lock, timeout, [&] { return app_.HasNamespace(name); });
         }
 
-        std::vector<uint8_t> Payload(std::uint64_t track_hash)
+        bool WaitNamespaceGone(const TrackName& name, std::chrono::milliseconds timeout)
         {
-            std::lock_guard lock(app_.mu);
-            return app_.received.at(track_hash);
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] { return !app_.HasNamespace(name); });
         }
 
-        bool SawSubscribe(std::uint64_t track_hash)
+        bool WaitPayload(TrackId track, std::chrono::milliseconds timeout)
         {
-            std::lock_guard lock(app_.mu);
-            return app_.subscribes.contains(track_hash);
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] { return app_.received.contains(track); });
         }
 
-        int SubscribeCount(std::uint64_t track_hash)
+        std::vector<uint8_t> Payload(TrackId track)
         {
             std::lock_guard lock(app_.mu);
-            const auto it = app_.subscribes.find(track_hash);
+            return app_.received.at(track);
+        }
+
+        bool SawSubscribe(TrackId track)
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.subscribes.contains(track);
+        }
+
+        int SubscribeCount(TrackId track)
+        {
+            std::lock_guard lock(app_.mu);
+            const auto it = app_.subscribes.find(track);
             return it == app_.subscribes.end() ? 0 : it->second;
         }
 
-        bool WaitSubscribeCount(std::uint64_t track_hash, int minimum, std::chrono::milliseconds timeout)
+        bool WaitSubscribeCount(TrackId track, int minimum, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
             return app_.cv.wait_for(lock, timeout, [&] {
-                const auto it = app_.subscribes.find(track_hash);
+                const auto it = app_.subscribes.find(track);
                 return it != app_.subscribes.end() && it->second >= minimum;
             });
         }
@@ -487,13 +541,18 @@ namespace {
             return node_->SetPeerMetric(host, port, metric);
         }
 
-        void Send(std::uint64_t track_hash, DataType type, std::uint64_t group_id, std::vector<uint8_t> payload)
+        void Send(TrackId track, DataType type, std::uint64_t group_id, std::vector<uint8_t> payload)
         {
             auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(payload));
-            node_->SendData(track_hash, 10, 1000, type, group_id, 0, std::move(bytes));
+            node_->SendData(track.scope, track.hash, 10, 1000, type, group_id, 0, std::move(bytes));
         }
 
-        void EndGroup(std::uint64_t track_hash, std::uint64_t group_id) { node_->EndSubgroup(track_hash, group_id, 0); }
+        void EndGroup(TrackId track, std::uint64_t group_id)
+        {
+            node_->EndSubgroup(track.scope, track.hash, group_id, 0);
+        }
+
+        void Unsubscribe(TrackId track) { node_->Unsubscribe(track.scope, track.hash); }
 
         std::uint64_t SubscribeTracks(const std::string& contact)
         {
@@ -555,11 +614,33 @@ namespace {
             return SubscribeTracks(contact) >= 1 && Publishes(contact) >= 1;
         }
 
-        bool WaitBytes(std::uint64_t track_hash, std::string_view text, std::chrono::milliseconds timeout)
+        bool HasIdentifiedPeer(const std::string& contact)
+        {
+            for (const auto& peer : node_->Peers()) {
+                if (peer.identified && peer.contact == contact) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool WaitIdentifiedPeer(const std::string& contact, std::chrono::milliseconds timeout)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (HasIdentifiedPeer(contact)) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return HasIdentifiedPeer(contact);
+        }
+
+        bool WaitBytes(TrackId track, std::string_view text, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
             return app_.cv.wait_for(lock, timeout, [&] {
-                const auto it = app_.history.find(track_hash);
+                const auto it = app_.history.find(track);
                 if (it == app_.history.end()) {
                     return false;
                 }
@@ -590,11 +671,12 @@ namespace {
             std::condition_variable cv;
             int peers_up{ 0 };
             int peers_down{ 0 };
-            std::map<std::uint64_t, std::vector<uint8_t>> published;
-            std::map<std::uint64_t, std::vector<uint8_t>> received;
-            std::map<std::uint64_t, std::vector<std::vector<uint8_t>>> history;
+            std::map<TrackId, std::vector<uint8_t>> published;
+            std::map<TrackId, std::vector<uint8_t>> received;
+            std::map<TrackId, std::vector<std::vector<uint8_t>>> history;
             std::vector<TrackName> tracks;
-            std::map<std::uint64_t, int> subscribes;
+            std::vector<TrackName> namespaces;
+            std::map<TrackId, int> subscribes;
             std::atomic<bool> subscribe_on_track{ false };
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
@@ -604,6 +686,16 @@ namespace {
             {
                 for (const auto& track : tracks) {
                     if (SameTrack(track, name)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool HasNamespace(const TrackName& name) const
+            {
+                for (const auto& name_space : namespaces) {
+                    if (SameTrack(name_space, name)) {
                         return true;
                     }
                 }
@@ -626,7 +718,7 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerStreamClosed(std::uint64_t, std::uint64_t, std::uint64_t, bool) override
+            void OnPeerStreamClosed(std::uint64_t, ScopeId, std::uint64_t, std::uint64_t, bool) override
             {
                 if (snapshot_on_up && peers != nullptr) {
                     const auto snapshot = peers->Peers();
@@ -647,14 +739,15 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerSubscribe(const TrackName&, std::uint64_t track_hash, const SubscribeParams&) override
+            void OnPeerSubscribe(const TrackName& name, std::uint64_t track_hash, const SubscribeParams&) override
             {
+                const TrackId track{ name.scope_id, track_hash };
                 std::vector<uint8_t> payload;
                 bool send = false;
                 {
                     std::lock_guard lock(mu);
-                    ++subscribes[track_hash];
-                    if (const auto it = published.find(track_hash); it != published.end()) {
+                    ++subscribes[track];
+                    if (const auto it = published.find(track); it != published.end()) {
                         payload = it->second;
                         send = true;
                     }
@@ -662,7 +755,7 @@ namespace {
 
                 if (send && peers != nullptr) {
                     auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(payload));
-                    peers->SendData(track_hash, 10, 1000, DataType::kDatagram, 1, 0, std::move(bytes));
+                    peers->SendData(track.scope, track.hash, 10, 1000, DataType::kDatagram, 1, 0, std::move(bytes));
                 }
                 cv.notify_all();
             }
@@ -687,7 +780,25 @@ namespace {
                 cv.notify_all();
             }
 
+            void OnPeerNamespace(ScopeId scope_id,
+                                 const std::vector<std::vector<uint8_t>>& name_space,
+                                 Encoding,
+                                 bool withdrawn) override
+            {
+                const TrackName name{ name_space, {}, scope_id };
+                {
+                    std::lock_guard lock(mu);
+                    if (withdrawn) {
+                        std::erase_if(namespaces, [&](const TrackName& entry) { return SameTrack(entry, name); });
+                    } else if (!HasNamespace(name)) {
+                        namespaces.push_back(name);
+                    }
+                }
+                cv.notify_all();
+            }
+
             void OnPeerData(std::uint64_t,
+                            ScopeId scope_id,
                             std::uint64_t track_hash,
                             bool,
                             std::optional<std::uint64_t>,
@@ -698,8 +809,9 @@ namespace {
                 }
                 {
                     std::lock_guard lock(mu);
-                    received[track_hash] = *data;
-                    history[track_hash].push_back(*data);
+                    const TrackId track{ scope_id, track_hash };
+                    received[track] = *data;
+                    history[track].push_back(*data);
                 }
                 cv.notify_all();
             }
@@ -740,6 +852,162 @@ namespace {
         CHECK(left.SawSubscribe(left_hash));
         CHECK(right.SawSubscribe(right_hash));
     }
+
+    NodeInfo RawNodeInfo(const std::string& contact)
+    {
+        NodeInfo info;
+        info.id = std::hash<std::string>{}(contact);
+        info.contact = contact;
+        return info;
+    }
+
+    std::vector<uint8_t> ConnectBytes(const std::string& contact)
+    {
+        Connect connect;
+        connect.mode = PeerMode::kBoth;
+        connect.node_info = RawNodeInfo(contact);
+        return connect.Serialize();
+    }
+
+    std::vector<uint8_t> ConnectOkBytes(const std::string& contact)
+    {
+        ConnectResponse response;
+        response.error = ProtocolError::kNoError;
+        response.node_info = RawNodeInfo(contact);
+        return response.Serialize();
+    }
+
+    std::vector<uint8_t> ConnectErrorBytes()
+    {
+        ConnectResponse response;
+        response.error = ProtocolError::kConnectError;
+        return response.Serialize();
+    }
+
+    // Records what a raw QUIC peer receives and when its connection closes.
+    class RawControl
+    {
+      public:
+        QuicConnection::Handlers Handlers(std::function<void(std::uint64_t stream_id)> on_first_message)
+        {
+            QuicConnection::Handlers handlers;
+            handlers.on_stream = [this, on_first_message](uint64_t stream_id, bool, std::vector<uint8_t> data, bool) {
+                bool first = false;
+                {
+                    std::lock_guard lock(mu_);
+                    received_.insert(received_.end(), data.begin(), data.end());
+                    if (!answered_ && received_.size() >= kCommonHeadersSize) {
+                        const auto length = ValueOf<uint32_t>({ received_.begin() + 3, received_.begin() + 7 });
+                        first = answered_ = received_.size() >= kCommonHeadersSize + length;
+                    }
+                }
+                if (first && on_first_message) {
+                    on_first_message(stream_id);
+                }
+                cv_.notify_all();
+            };
+            handlers.on_closed = [this](uint64_t peer_error) {
+                {
+                    std::lock_guard lock(mu_);
+                    closed_ = true;
+                    peer_error_ = peer_error;
+                }
+                cv_.notify_all();
+            };
+            return handlers;
+        }
+
+        bool WaitClosed(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(mu_);
+            return cv_.wait_for(lock, timeout, [&] { return closed_; });
+        }
+
+        uint64_t PeerError()
+        {
+            std::lock_guard lock(mu_);
+            return peer_error_;
+        }
+
+      private:
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::vector<uint8_t> received_;
+        bool answered_{ false };
+        bool closed_{ false };
+        uint64_t peer_error_{ 0 };
+    };
+
+    class RawDialer
+    {
+      public:
+        RawDialer(const TestIdentity& identity, uint16_t port, std::vector<uint8_t> connect, const std::string& alpn)
+        {
+            auto handlers = control.Handlers({});
+            handlers.on_ready = [this, connect = std::move(connect)] {
+                const auto stream = connection_->OpenBidirectional(0);
+                connection_->Send(stream->id, connect, false);
+            };
+            connection_ =
+              QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, std::move(handlers), alpn);
+            connection_->Start();
+        }
+
+        ~RawDialer()
+        {
+            connection_->SetHandlers({});
+            connection_->Close();
+            connection_->StopEndpoint();
+        }
+
+        RawControl control;
+
+      private:
+        std::shared_ptr<QuicConnection> connection_;
+    };
+
+    class RawListener
+    {
+      public:
+        RawListener(const TestIdentity& identity, std::vector<uint8_t> response)
+          : port_(EphemeralPort())
+        {
+            endpoint_ = QuicEndpoint::Listen(
+              identity.cert(), identity.key(), port_, [this, response](const std::shared_ptr<QuicConnection>& conn) {
+                  {
+                      std::lock_guard lock(mu_);
+                      connections_.push_back(conn);
+                  }
+                  std::weak_ptr<QuicConnection> weak = conn;
+                  conn->SetHandlers(control.Handlers([weak, response](std::uint64_t stream_id) {
+                      if (const auto locked = weak.lock()) {
+                          locked->Send(stream_id, response, false);
+                      }
+                  }));
+              });
+        }
+
+        ~RawListener()
+        {
+            {
+                std::lock_guard lock(mu_);
+                for (const auto& conn : connections_) {
+                    conn->SetHandlers({});
+                }
+            }
+            endpoint_->Shutdown();
+        }
+
+        uint16_t port() const { return port_; }
+
+        RawControl control;
+
+      private:
+        uint16_t port_;
+        std::mutex mu_;
+        std::vector<std::shared_ptr<QuicConnection>> connections_;
+        std::shared_ptr<QuicEndpoint> endpoint_;
+    };
 
 } // namespace
 
@@ -1045,6 +1313,7 @@ namespace {
     {
       public:
         void OnPeerData(std::uint64_t,
+                        ScopeId,
                         std::uint64_t,
                         bool,
                         std::optional<std::uint64_t>,
@@ -1258,7 +1527,7 @@ TEST_CASE("Application threads call the peer manager while the peer restarts")
               if (i % 2 == 0) {
                   left.Subscribe(idle_track);
               } else {
-                  left.node().Unsubscribe(idle_hash);
+                  left.Unsubscribe(idle_hash);
               }
           },
           std::chrono::milliseconds(2));
@@ -1266,7 +1535,7 @@ TEST_CASE("Application threads call the peer manager while the peer restarts")
           [&](int) {
               (void)left.node().Peers();
               (void)right.node().Peers();
-              (void)right.node().HasSubscribers(right_hash);
+              (void)right.node().HasSubscribers(ScopeId{}, right_hash);
           },
           std::chrono::milliseconds(2));
         Repeat restarter(
@@ -1404,4 +1673,121 @@ TEST_CASE("Five relays in a full mesh deliver every track to every node")
             CHECK(BytesAsText(relays[i]->Payload(hash)) == "from-mesh-" + std::to_string(j));
         }
     }
+}
+
+TEST_CASE("Scopes that publish the same name reach only their own subscribers")
+{
+    // publisher (edge) <--dial-- via (kVia) <--dial-- subscriber (edge)
+    // Scopes 1 and 2 both publish a/t on the publisher. The subscriber asks for each scope in turn.
+    const TestIdentity identity;
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", publisher.port() } }, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto track_1 = MakeTrack("a", "t", 1);
+    const auto track_2 = MakeTrack("a", "t", 2);
+    const auto id_1 = IdOf(track_1);
+    const auto id_2 = IdOf(track_2);
+    REQUIRE(id_1.hash == id_2.hash);
+
+    publisher.Publish(track_1, Bytes("scope-1-first"));
+    publisher.Publish(track_2, Bytes("scope-2-first"));
+    REQUIRE_MESSAGE(subscriber.WaitTrack(track_1, kWait), "scope 1 announcement did not arrive");
+    REQUIRE_MESSAGE(subscriber.WaitTrack(track_2, kWait), "scope 2 announcement did not arrive");
+    CHECK_FALSE(subscriber.WaitTrack(MakeTrack("a", "t", 3), std::chrono::milliseconds(0)));
+
+    subscriber.Subscribe(track_1);
+    REQUIRE_MESSAGE(subscriber.WaitPayload(id_1, kWait), "scope 1 datagram did not arrive");
+    CHECK(BytesAsText(subscriber.Payload(id_1)) == "scope-1-first");
+    CHECK(publisher.SawSubscribe(id_1));
+    CHECK_FALSE(publisher.SawSubscribe(id_2));
+    CHECK_FALSE(subscriber.WaitPayload(id_2, std::chrono::milliseconds(500)));
+
+    subscriber.Subscribe(track_2);
+    REQUIRE_MESSAGE(subscriber.WaitPayload(id_2, kWait), "scope 2 datagram did not arrive");
+    CHECK(BytesAsText(subscriber.Payload(id_2)) == "scope-2-first");
+    CHECK(BytesAsText(subscriber.Payload(id_1)) == "scope-1-first");
+
+    publisher.Send(id_1, DataType::kNewStream, 2, Bytes("scope-1-stream"));
+    publisher.Send(id_2, DataType::kNewStream, 2, Bytes("scope-2-stream"));
+    publisher.EndGroup(id_1, 2);
+    publisher.EndGroup(id_2, 2);
+    REQUIRE_MESSAGE(subscriber.WaitBytes(id_1, "scope-1-stream", kWait), "scope 1 stream did not arrive");
+    REQUIRE_MESSAGE(subscriber.WaitBytes(id_2, "scope-2-stream", kWait), "scope 2 stream did not arrive");
+    CHECK_FALSE(subscriber.WaitBytes(id_1, "scope-2", std::chrono::milliseconds(0)));
+    CHECK_FALSE(subscriber.WaitBytes(id_2, "scope-1", std::chrono::milliseconds(0)));
+
+    subscriber.Unsubscribe(id_1);
+    REQUIRE_MESSAGE(publisher.WaitSubscribeTracks("via-mid", 1, kWait), "scope 1 egress was not withdrawn");
+    publisher.Send(id_1, DataType::kDatagram, 3, Bytes("scope-1-after"));
+    publisher.Send(id_2, DataType::kDatagram, 3, Bytes("scope-2-after"));
+    REQUIRE_MESSAGE(subscriber.WaitBytes(id_2, "scope-2-after", kWait), "scope 2 stopped after scope 1 left");
+    CHECK_FALSE(subscriber.WaitBytes(id_1, "scope-1-after", std::chrono::milliseconds(500)));
+}
+
+TEST_CASE("A local announce reports only subscribes in its own scope")
+{
+    // The subscribe arrives first. Each later announce reports the stored subscribes it matches
+    // by namespace prefix, on the calling thread, before Announce returns.
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+
+    const auto id_1 = IdOf(MakeTrack("a", "t", 1));
+    subscriber.Subscribe(MakeTrack("a", "t", 1));
+    REQUIRE_MESSAGE(publisher.WaitSubscribeCount(id_1, 1, kWait), "scope 1 subscribe did not reach the publisher");
+    const auto reported = publisher.SubscribeCount(id_1);
+
+    publisher.PublishNamespace(MakeTrack("a", "", 2));
+    CHECK_EQ(publisher.SubscribeCount(id_1), reported);
+    CHECK_EQ(publisher.SubscribeCount(TrackId{ ScopeId{ 2 }, id_1.hash }), 0);
+
+    publisher.PublishNamespace(MakeTrack("a", "", 1));
+    CHECK_EQ(publisher.SubscribeCount(id_1), reported + 1);
+}
+
+TEST_CASE("Namespaces with the same tuples in two scopes are separate")
+{
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+
+    const auto room_1 = MakeTrack("room", "", 1);
+    const auto room_2 = MakeTrack("room", "", 2);
+    publisher.PublishNamespace(room_1);
+    publisher.PublishNamespace(room_2);
+    REQUIRE_MESSAGE(subscriber.WaitNamespace(room_1, kWait), "scope 1 namespace did not arrive");
+    REQUIRE_MESSAGE(subscriber.WaitNamespace(room_2, kWait), "scope 2 namespace did not arrive");
+    CHECK_FALSE(subscriber.HasNamespace(MakeTrack("room", "")));
+
+    publisher.WithdrawNamespace(room_1);
+    REQUIRE_MESSAGE(subscriber.WaitNamespaceGone(room_1, kWait), "scope 1 namespace was not withdrawn");
+    CHECK(subscriber.HasNamespace(room_2));
+}
+
+TEST_CASE("A relay drops a peer that answers CONNECT with an error")
+{
+    const TestIdentity identity;
+    RawListener accepting(identity, ConnectOkBytes("raw-ok"));
+    RawListener refusing(identity, ConnectErrorBytes());
+    Relay dialer(
+      "edge-b", NodeType::kEdge, { { "127.0.0.1", accepting.port() }, { "127.0.0.1", refusing.port() } }, identity);
+
+    CHECK(dialer.WaitIdentifiedPeer("raw-ok", kWait));
+    CHECK(refusing.control.WaitClosed(kWait));
+}
+
+TEST_CASE("A relay refuses a dialer that offers a different ALPN")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer current(identity, listener.port(), ConnectBytes("raw-current"), kAlpn);
+    CHECK(listener.WaitIdentifiedPeer("raw-current", kWait));
+
+    RawDialer released(identity, listener.port(), ConnectBytes("raw-released"), "moq-fabric");
+    REQUIRE(released.control.WaitClosed(kWait));
+    CHECK_EQ(released.control.PeerError(), kAlpnMismatch);
+    CHECK_FALSE(listener.HasIdentifiedPeer("raw-released"));
 }

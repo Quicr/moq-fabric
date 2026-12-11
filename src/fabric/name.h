@@ -6,6 +6,7 @@
 
 #include <moq/fabric/types.h>
 
+#include <compare>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -142,6 +143,16 @@ namespace moq::fabric {
     {
         NameSpace name_space;
         std::vector<uint8_t> name;
+        ScopeId scope_id;
+    };
+
+    /// A full-name hash is unique only inside one scope.
+    struct TrackKey
+    {
+        ScopeId scope_id;
+        std::uint64_t fullname_hash{ 0 };
+
+        friend std::strong_ordering operator<=>(const TrackKey&, const TrackKey&) = default;
     };
 
     struct TrackHash

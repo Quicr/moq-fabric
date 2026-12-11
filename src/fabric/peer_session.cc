@@ -69,8 +69,12 @@ namespace moq::fabric {
                 self->OnReady();
             }
         };
-        handlers.on_closed = [weak] {
+        handlers.on_closed = [weak](uint64_t peer_error) {
             if (auto self = weak.lock()) {
+                if (peer_error == kAlpnMismatch) {
+                    SPDLOG_LOGGER_WARN(
+                      self->config_.logger, "Peer conn_id {} does not support ALPN {}", self->GetSessionId(), kAlpn);
+                }
                 self->OnTransportClosed();
             }
         };
@@ -305,9 +309,9 @@ namespace moq::fabric {
         return { it->second.id, is_new };
     }
 
-    std::vector<NodeIdValueType> PeerSession::SubscribeSourceNodes(std::uint64_t full_name_hash) const
+    std::vector<NodeIdValueType> PeerSession::SubscribeSourceNodes(TrackKey track) const
     {
-        const auto it = sub_sns_.find(full_name_hash);
+        const auto it = sub_sns_.find(track);
         if (it == sub_sns_.end()) {
             return {};
         }
@@ -324,11 +328,11 @@ namespace moq::fabric {
         return it->second;
     }
 
-    std::pair<SubscribeNodeSetId, bool> PeerSession::AddSubscribeSourceNode(std::uint64_t full_name_hash,
+    std::pair<SubscribeNodeSetId, bool> PeerSession::AddSubscribeSourceNode(TrackKey track,
                                                                             NodeIdValueType sub_node_id,
                                                                             uint8_t priority)
     {
-        auto [it, _] = sub_sns_.try_emplace(full_name_hash);
+        auto [it, _] = sub_sns_.try_emplace(track);
         auto& sns = it->second;
 
         if (it->second.id == 0) {
@@ -346,13 +350,12 @@ namespace moq::fabric {
         return { it->second.id, is_new };
     }
 
-    std::pair<bool, bool> PeerSession::RemoveSubscribeSourceNode(std::uint64_t full_name_hash,
-                                                                 NodeIdValueType sub_node_id)
+    std::pair<bool, bool> PeerSession::RemoveSubscribeSourceNode(TrackKey track, NodeIdValueType sub_node_id)
     {
         bool node_removed{ false };
         bool sns_removed{ false };
 
-        auto it = sub_sns_.find(full_name_hash);
+        auto it = sub_sns_.find(track);
         if (it != sub_sns_.end()) {
             auto& sns = it->second;
 
@@ -577,6 +580,21 @@ namespace moq::fabric {
         SendControl(connect_resp.Serialize());
     }
 
+    void PeerSession::Reject()
+    {
+        controL_msg_buffer_.clear();
+
+        // Close() releases the connection, which picoquic uses until the stream callback returns.
+        // Close() also detaches the picoquic callback. This task reports the close in its place.
+        Defer([self = shared_from_this(), connection = connection_] {
+            if (self->connection_ != connection || !self->IsUsable()) {
+                return;
+            }
+            connection->Close();
+            self->OnTransportClosed();
+        });
+    }
+
     void PeerSession::ProcessControlMessage()
     try {
         if (controL_msg_buffer_.size() >= kCommonHeadersSize) {
@@ -584,7 +602,6 @@ namespace moq::fabric {
             auto bytes = std::span<uint8_t>{ cursor_it, cursor_it + kCommonHeadersSize };
             cursor_it += kCommonHeadersSize;
 
-            // TODO(tievens): Implement version checking and error handling
             auto version = bytes.front();
             auto type = ValueOf<uint16_t>({ bytes.begin() + 1, bytes.begin() + 3 });
             auto data_len = ValueOf<uint32_t>({ bytes.begin() + 3, bytes.begin() + 7 });
@@ -641,9 +658,11 @@ namespace moq::fabric {
                             }
                             manager_.ForwardingBaseSyncPeer(*this);
                         } else {
-                            SPDLOG_LOGGER_DEBUG(config_.logger,
-                                                "Connect error response from error: {}",
-                                                static_cast<int>(connect_resp.error));
+                            SPDLOG_LOGGER_WARN(config_.logger,
+                                               "Connect error response from error: {}",
+                                               static_cast<int>(connect_resp.error));
+                            Reject();
+                            return;
                         }
                         break;
                     }
@@ -911,7 +930,7 @@ namespace moq::fabric {
                                 stream_id,
                                 static_cast<int>(flag),
                                 data_header.track_full_name_hash);
-            manager_.CloseStream(conn_id, data_header.sns_id, stream_id, data_header.track_full_name_hash, flag);
+            manager_.CloseStream(conn_id, data_header.sns_id, stream_id, data_header.Track(), flag);
 
             rx_stream_headers_.erase(header_it);
 

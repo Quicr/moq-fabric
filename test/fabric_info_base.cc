@@ -124,16 +124,16 @@ TEST_CASE("Prefix match announces")
     const auto ns3 = NameSpace{ "first"s, "second"s };
     const auto ns4 = NameSpace{ "first"s };
 
-    auto result = ib->GetAnnounceIds(ns1, {}, false);
+    auto result = ib->GetAnnounceIds(ScopeId{}, ns1, {}, false);
     CHECK_EQ(result.size(), 0);
 
-    result = ib->GetAnnounceIds(ns2, {}, false);
+    result = ib->GetAnnounceIds(ScopeId{}, ns2, {}, false);
     CHECK_EQ(result.size(), 1);
 
-    result = ib->GetAnnounceIds(ns3, {}, false);
+    result = ib->GetAnnounceIds(ScopeId{}, ns3, {}, false);
     CHECK_EQ(result.size(), 1);
 
-    result = ib->GetAnnounceIds(ns4, {}, false);
+    result = ib->GetAnnounceIds(ScopeId{}, ns4, {}, false);
     CHECK_EQ(result.size(), 1);
 }
 
@@ -158,7 +158,7 @@ TEST_CASE("Announce withdraw is per session")
     CHECK(base.AddAnnounce(track, 1));
     CHECK_FALSE(base.AddAnnounce(track, 2));
     CHECK_FALSE(base.RemoveAnnounce(track, 1));
-    CHECK_EQ(base.GetAnnounceIds(full.name_space, full.name, true).size(), 1);
+    CHECK_EQ(base.GetAnnounceIds(ScopeId{}, full.name_space, full.name, true).size(), 1);
     CHECK_FALSE(base.prefix_lookup_announces_.empty());
 
     CHECK_FALSE(base.RemoveAnnounce(track, 9));
@@ -198,6 +198,94 @@ TEST_CASE("Announce withdraw is per session")
     CHECK(base.prefix_lookup_announces_.empty());
 }
 
+TEST_CASE("Announces with the same name in two scopes are separate")
+{
+    using namespace moq::fabric;
+
+    const auto full = FullName{ NameSpace{ "a"s, "b"s, "c"s }, { 't' } };
+    const auto hash = TrackHash(full);
+    const ScopeId scope_1{ 1 };
+    const ScopeId scope_2{ 2 };
+    const ScopeId scope_3{ 3 };
+
+    AnnounceInfo scope_a;
+    scope_a.track.fullname_hash = hash.track_fullname_hash;
+    scope_a.track.name_space = full.name_space;
+    scope_a.track.name = full.name;
+    scope_a.track.source_node_id = 7;
+    scope_a.track.scope_id = scope_1;
+
+    AnnounceInfo scope_b = scope_a;
+    scope_b.track.source_node_id = 8;
+    scope_b.track.scope_id = scope_2;
+
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(scope_a, 1));
+    CHECK(base.AddAnnounce(scope_b, 1));
+    CHECK_EQ(base.announces_.size(), 2);
+
+    CHECK_EQ(base.GetAnnounceIds(scope_1, full.name_space, full.name, true), std::set<NodeIdValueType>{ 7 });
+    CHECK_EQ(base.GetAnnounceIds(scope_2, full.name_space, full.name, true), std::set<NodeIdValueType>{ 8 });
+    CHECK(base.GetAnnounceIds(scope_3, full.name_space, full.name, true).empty());
+
+    const auto prefix = NameSpace{ "a"s, "b"s };
+    CHECK_EQ(base.GetAnnounceIds(scope_1, prefix, {}, false), std::set<NodeIdValueType>{ 7 });
+    CHECK_EQ(base.GetAnnounceIds(scope_2, prefix, {}, false), std::set<NodeIdValueType>{ 8 });
+    CHECK(base.GetAnnounceIds(scope_3, prefix, {}, false).empty());
+
+    CHECK(base.RemoveAnnounce(scope_a, 1));
+    CHECK(base.GetAnnounceIds(scope_1, prefix, {}, false).empty());
+    CHECK_EQ(base.GetAnnounceIds(scope_2, prefix, {}, false), std::set<NodeIdValueType>{ 8 });
+    CHECK_EQ(base.GetAnnounceIds(scope_2, full.name_space, full.name, true), std::set<NodeIdValueType>{ 8 });
+
+    CHECK(base.RemoveAnnounce(scope_b, 1));
+    CHECK(base.announces_.empty());
+    CHECK(base.prefix_lookup_announces_.empty());
+}
+
+TEST_CASE("Subscribes with the same name in two scopes are separate")
+{
+    using namespace moq::fabric;
+
+    auto make = [](std::uint64_t scope_id, std::uint16_t seq) {
+        SubscribeInfo info;
+        info.track.fullname_hash = 0xabc;
+        info.track.scope_id = ScopeId{ scope_id };
+        info.track.source_node_id = 42;
+        info.details.seq = seq;
+        return info;
+    };
+    const TrackKey track_1{ ScopeId{ 1 }, 0xabc };
+    const TrackKey track_2{ ScopeId{ 2 }, 0xabc };
+
+    ForwardingBase base;
+    CHECK(base.AddSubscribe(make(1, 5)));
+    CHECK(base.AddSubscribe(make(2, 1)));
+    CHECK_EQ(base.subscribes_.size(), 2);
+    CHECK(base.StoredSequence(track_1, 42) == std::optional<std::uint16_t>(5));
+    CHECK(base.StoredSequence(track_2, 42) == std::optional<std::uint16_t>(1));
+    CHECK_FALSE(base.GetSubscribe(TrackKey{ ScopeId{}, 0xabc }, 42).has_value());
+
+    CHECK(base.RemoveSubscribe(make(1, 6)));
+    CHECK_FALSE(base.GetSubscribe(track_1, 42).has_value());
+    CHECK(base.GetSubscribe(track_2, 42).has_value());
+
+    const auto rows = base.SequencesFor(42);
+    REQUIRE_EQ(rows.size(), 2);
+    const auto directory =
+      std::filesystem::temp_directory_path() / ("moq-fabric-seq-scope-" + std::to_string(std::rand()));
+    std::filesystem::create_directories(directory);
+    const auto path = directory / "subscribe-seq";
+    REQUIRE(SaveSubscribeSequenceFile(path, rows));
+    const auto loaded = LoadSubscribeSequenceFile(path);
+    REQUIRE_EQ(loaded.size(), 2);
+    CHECK(loaded[0].track == track_1);
+    CHECK_EQ(loaded[0].seq, 6);
+    CHECK(loaded[1].track == track_2);
+    CHECK_EQ(loaded[1].seq, 1);
+    std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("Purged session reports streams delivered locally")
 {
     using namespace moq::fabric;
@@ -206,25 +294,27 @@ TEST_CASE("Purged session reports streams delivered locally")
     base.peer_fib_.try_emplace({ 1, 7 });
     base.peer_fib_.try_emplace({ 2, 7 });
 
-    CHECK(base.NoteLocalStream(1, 91, 100));
-    CHECK(base.NoteLocalStream(1, 91, 100));
-    CHECK(base.NoteLocalStream(1, 92, 100));
-    CHECK(base.NoteLocalStream(2, 91, 200));
-    CHECK_FALSE(base.NoteLocalStream(3, 5, 300));
+    const TrackKey first{ ScopeId{}, 100 };
+    const TrackKey second{ ScopeId{ 4 }, 200 };
+    CHECK(base.NoteLocalStream(1, 91, first));
+    CHECK(base.NoteLocalStream(1, 91, first));
+    CHECK(base.NoteLocalStream(1, 92, first));
+    CHECK(base.NoteLocalStream(2, 91, second));
+    CHECK_FALSE(base.NoteLocalStream(3, 5, TrackKey{ ScopeId{}, 300 }));
 
     base.ForgetLocalStream(1, 92);
 
     const auto purged = base.PurgePeerSessionInfo(1);
     REQUIRE(purged.streams.size() == 1);
     CHECK(purged.streams[0].stream_id == 91);
-    CHECK(purged.streams[0].track_hash == 100);
+    CHECK(purged.streams[0].track == first);
     CHECK(base.peer_fib_.find({ 1, 7 }) == base.peer_fib_.end());
     CHECK(base.PurgePeerSessionInfo(1).streams.empty());
 
     const auto other = base.PurgePeerSessionInfo(2);
     REQUIRE(other.streams.size() == 1);
     CHECK(other.streams[0].stream_id == 91);
-    CHECK(other.streams[0].track_hash == 200);
+    CHECK(other.streams[0].track == second);
 }
 
 namespace {
@@ -245,21 +335,22 @@ TEST_CASE("Subscribe sequence retention")
 
     ForwardingBase base;
     const std::uint64_t hash = 0xabc;
+    const TrackKey key{ ScopeId{}, hash };
     const NodeIdValueType source = 42;
     const auto now = clock::now();
 
     CHECK(base.AddSubscribe(Subscribe(hash, source, 5)));
     CHECK_FALSE(base.AddSubscribe(Subscribe(hash, source, 5)));
     CHECK_FALSE(base.AddSubscribe(Subscribe(hash, source, 4)));
-    CHECK(base.GetSubscribe(hash, source).has_value());
+    CHECK(base.GetSubscribe(key, source).has_value());
 
     CHECK_FALSE(base.RemoveSubscribe(Subscribe(hash, source, 4)));
     CHECK_FALSE(base.RemoveSubscribe(Subscribe(hash, source, 5)));
-    CHECK(base.GetSubscribe(hash, source).has_value());
+    CHECK(base.GetSubscribe(key, source).has_value());
 
     CHECK(base.RemoveSubscribe(Subscribe(hash, source, 6)));
-    CHECK_FALSE(base.GetSubscribe(hash, source).has_value());
-    CHECK(base.StoredSequence(hash, source) == std::optional<std::uint16_t>(6));
+    CHECK_FALSE(base.GetSubscribe(key, source).has_value());
+    CHECK(base.StoredSequence(key, source) == std::optional<std::uint16_t>(6));
     CHECK_FALSE(base.AddSubscribe(Subscribe(hash, source, 6)));
     CHECK(base.AddSubscribe(Subscribe(hash, source, 7)));
 
@@ -269,24 +360,24 @@ TEST_CASE("Subscribe sequence retention")
 
     base.NoteSourceUnreachable(source, now);
     CHECK_FALSE(base.AddSubscribe(Subscribe(hash, source, 1)));
-    CHECK(base.StoredSequence(hash, source) == std::optional<std::uint16_t>(7));
+    CHECK(base.StoredSequence(key, source) == std::optional<std::uint16_t>(7));
     CHECK(base.AddSubscribe(Subscribe(hash, source, 8)));
     base.NoteSourceReachable(source);
     base.ExpireSubscribeSequences(now + std::chrono::seconds(60));
-    CHECK(base.StoredSequence(hash, source) == std::optional<std::uint16_t>(8));
+    CHECK(base.StoredSequence(key, source) == std::optional<std::uint16_t>(8));
 
     base.NoteSourceUnreachable(source, now);
     base.NoteSourceReachable(source);
     base.ExpireSubscribeSequences(now + std::chrono::seconds(60));
-    CHECK_FALSE(base.StoredSequence(hash, source).has_value());
+    CHECK_FALSE(base.StoredSequence(key, source).has_value());
     CHECK(base.AddSubscribe(Subscribe(hash, source, 1)));
-    CHECK(base.StoredSequence(hash, source) == std::optional<std::uint16_t>(1));
+    CHECK(base.StoredSequence(key, source) == std::optional<std::uint16_t>(1));
 
     CHECK(base.RemoveSubscribe(Subscribe(hash, source, 1), true));
-    CHECK_FALSE(base.GetSubscribe(hash, source).has_value());
-    CHECK(base.StoredSequence(hash, source) == std::optional<std::uint16_t>(1));
+    CHECK_FALSE(base.GetSubscribe(key, source).has_value());
+    CHECK(base.StoredSequence(key, source) == std::optional<std::uint16_t>(1));
     CHECK(base.AddSubscribe(Subscribe(hash, source, 1)));
-    CHECK(base.GetSubscribe(hash, source).has_value());
+    CHECK(base.GetSubscribe(key, source).has_value());
     CHECK(base.AddSubscribe(Subscribe(hash, source, 2)));
 
     {
@@ -294,18 +385,19 @@ TEST_CASE("Subscribe sequence retention")
         // sequence ring alone. The epoch keeps it from being accepted or cancelling retention.
         const NodeIdValueType other = 99;
         const std::uint64_t wrap = 0xe01;
+        const TrackKey wrap_key{ ScopeId{}, wrap };
         CHECK(base.AddSubscribe(Subscribe(wrap, other, 65535)));
         auto reset = Subscribe(wrap, other, 0);
         reset.details.epoch = 1;
         base.NoteSourceUnreachable(other, now);
         CHECK_FALSE(base.AddSubscribe(reset));
-        CHECK(base.StoredSequence(wrap, other) == std::optional<std::uint16_t>(65535));
-        CHECK(base.StoredEpoch(wrap, other) == std::optional<std::uint16_t>(0));
+        CHECK(base.StoredSequence(wrap_key, other) == std::optional<std::uint16_t>(65535));
+        CHECK(base.StoredEpoch(wrap_key, other) == std::optional<std::uint16_t>(0));
         base.ExpireSubscribeSequences(now + std::chrono::seconds(60));
-        CHECK_FALSE(base.StoredSequence(wrap, other).has_value());
+        CHECK_FALSE(base.StoredSequence(wrap_key, other).has_value());
         CHECK(base.AddSubscribe(reset));
-        CHECK(base.StoredEpoch(wrap, other) == std::optional<std::uint16_t>(1));
-        CHECK(base.StoredSequence(wrap, other) == std::optional<std::uint16_t>(0));
+        CHECK(base.StoredEpoch(wrap_key, other) == std::optional<std::uint16_t>(1));
+        CHECK(base.StoredSequence(wrap_key, other) == std::optional<std::uint16_t>(0));
 
         auto old_epoch = Subscribe(0xe02, other, 1);
         old_epoch.details.epoch = 65535;
@@ -313,11 +405,11 @@ TEST_CASE("Subscribe sequence retention")
         auto wrapped_epoch = Subscribe(0xe02, other, 0);
         wrapped_epoch.details.epoch = 0;
         CHECK_FALSE(base.AddSubscribe(wrapped_epoch));
-        CHECK(base.StoredEpoch(0xe02, other) == std::optional<std::uint16_t>(65535));
+        CHECK(base.StoredEpoch(TrackKey{ ScopeId{}, 0xe02 }, other) == std::optional<std::uint16_t>(65535));
     }
 
-    base.SeedSequence(0x111, source, 9);
-    CHECK_FALSE(base.GetSubscribe(0x111, source).has_value());
+    base.SeedSequence(TrackKey{ ScopeId{}, 0x111 }, source, 9);
+    CHECK_FALSE(base.GetSubscribe(TrackKey{ ScopeId{}, 0x111 }, source).has_value());
     CHECK(base.AddSubscribe(Subscribe(0x111, source, 9)));
     CHECK_FALSE(base.AddSubscribe(Subscribe(0x111, source, 9)));
     CHECK_FALSE(base.AddSubscribe(Subscribe(0x111, source, 8)));
@@ -345,6 +437,7 @@ TEST_CASE("Subscribe sequence retention")
     }
     const auto with_epoch = LoadSubscribeSequenceFile(path);
     CHECK_EQ(with_epoch.size(), 1);
+    CHECK(with_epoch[0].track == key);
     CHECK_EQ(with_epoch[0].epoch, 7);
     CHECK_EQ(with_epoch[0].seq, 4);
     std::filesystem::remove_all(directory);

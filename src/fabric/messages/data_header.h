@@ -24,6 +24,7 @@ namespace moq::fabric {
         DataType type{ DataType::kNewStream };   ///< Type of the data object
         SubscribeNodeSetId sns_id{ 0 };          ///< SNS ID used by the peer
         std::uint64_t track_full_name_hash{ 0 }; ///< Full Track name (aka track alias)
+        ScopeId scope_id;                        ///< MOQT scope of the track
 
         uint8_t priority{ 1 }; ///< Stream only; Priority for new stream
         uint32_t ttl{ 2000 };  ///< Stream only; Time to live in millis for stream objects
@@ -46,6 +47,8 @@ namespace moq::fabric {
         DataHeader(std::span<uint8_t const> serialized_data);
 
         uint32_t SizeBytes() const;
+
+        TrackKey Track() const { return { scope_id, track_full_name_hash }; }
 
       private:
     };
