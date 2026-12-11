@@ -280,6 +280,12 @@ namespace moq::fabric {
                 signal(flush);
                 return;
             }
+            // picoquic can delete a server connection on the turn after it disconnects.
+            if (flush->extra) {
+                self->cnx_ = nullptr;
+                signal(flush);
+                return;
+            }
             // picoquic_close stamps the wake time with a later clock than the one this
             // turn's send already sampled, so that send skips the datagram and leaves
             // the connection disconnecting. Windows timers make that gap visible.
@@ -289,14 +295,9 @@ namespace moq::fabric {
                 self->WatchCloseSend(flush);
                 return;
             }
-            if (!flush->extra) {
-                flush->extra = true;
-                self->endpoint_->Post([] {});
-                self->WatchCloseSend(flush);
-                return;
-            }
-            self->cnx_ = nullptr;
-            signal(flush);
+            flush->extra = true;
+            self->endpoint_->Post([] {});
+            self->WatchCloseSend(flush);
         });
     }
 
