@@ -154,6 +154,8 @@ namespace moq::fabric {
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
         void PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw = false);
         std::shared_ptr<PeerSession> GetPeerSession(PeerSessionId peer_session_id);
+        /// Null when neither map holds the id. Takes mutex_. Call it without either engine lock held.
+        std::shared_ptr<PeerSession> FindPeerSession(PeerSessionId peer_session_id);
 
         /**
          * @brief Point new streams for one subscriber node at the peer now selected as best
@@ -198,7 +200,7 @@ namespace moq::fabric {
 
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 
-        bool stop_{ false };
+        std::atomic<bool> stop_{ false };
         /// New subgroups skipped because every egress was drained or the stream open failed.
         /// Touched only while info_base_->mutex_ is held.
         std::map<TrackKey, std::vector<HeldPublish>> held_publish_;

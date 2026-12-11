@@ -9,6 +9,7 @@
 
 #include <doctest/doctest.h>
 
+#include "fabric/engine.h"
 #include <moq/fabric/peer_manager.h>
 
 #include "fabric/messages/connect.h"
@@ -1790,4 +1791,22 @@ TEST_CASE("A relay refuses a dialer that offers a different ALPN")
     REQUIRE(released.control.WaitClosed(kWait));
     CHECK_EQ(released.control.PeerError(), kAlpnMismatch);
     CHECK_FALSE(listener.HasIdentifiedPeer("raw-released"));
+}
+
+TEST_CASE("Data from a session the engine no longer holds is dropped")
+{
+    // Teardown removes a session from the maps while its packet thread can still deliver data.
+    const TestIdentity identity;
+    Config config;
+    config.node_id = "edge-engine";
+    config.node_type = NodeType::kEdge;
+    config.listen_port = EphemeralPort();
+    config.tls_cert_filename = identity.cert();
+    config.tls_key_filename = identity.key();
+    config.logger = spdlog::default_logger();
+    Engine engine(config);
+
+    const auto data = std::make_shared<const std::vector<uint8_t>>(Bytes("orphan"));
+    const DataHeader header(1, 0xabc, DataType::kNewStream);
+    CHECK_NOTHROW(engine.ForwardPeerData(12345, true, 3, header, data, 0, SendFlags{ true, false }));
 }
