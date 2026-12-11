@@ -635,20 +635,24 @@ namespace moq::fabric {
                     MoveSubscriberToBest(node_id);
                 }
 
-                // Remove all announces if no active peering sessions exists
+                // Remove all announces if no active peering sessions exists. This runs on the
+                // packet thread, which also inserts and erases those maps under mutex_.
                 bool remove_announce{ true };
-                for (const auto& [id, peer_sess] : client_peer_sessions_) {
-                    if (peer_sess->Status() == PeerSession::StatusValue::kConnected) {
-                        remove_announce = false;
-                        break;
-                    }
-                }
-
-                if (remove_announce) {
-                    for (const auto& [id, peer_sess] : server_peer_sessions_) {
+                {
+                    std::lock_guard lock(mutex_);
+                    for (const auto& [id, peer_sess] : client_peer_sessions_) {
                         if (peer_sess->Status() == PeerSession::StatusValue::kConnected) {
                             remove_announce = false;
                             break;
+                        }
+                    }
+
+                    if (remove_announce) {
+                        for (const auto& [id, peer_sess] : server_peer_sessions_) {
+                            if (peer_sess->Status() == PeerSession::StatusValue::kConnected) {
+                                remove_announce = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1523,20 +1527,31 @@ namespace moq::fabric {
 
         // Callbacks keep a session alive and can run after the map releases it. Disconnect joins
         // outbound packet loops first, while this engine is still intact for those callbacks.
+        // Releasing the last reference is not enough: a posted keep-alive or another thread can
+        // still own the session, so ~PeerSession would not run here.
+        //
+        // The server packet loop runs until the endpoint shuts down below, and it inserts and
+        // erases sessions under mutex_. Move the sessions out and clear the maps under that lock.
+        // Disconnect and ~PeerSession both wait on the packet thread, and an accept or a delegate
+        // there can take mutex_, so neither runs until the lock is released.
         std::vector<std::shared_ptr<PeerSession>> sessions;
-        sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
-        for (const auto& [_, sess] : client_peer_sessions_) {
-            sessions.push_back(sess);
-        }
-        for (const auto& [_, sess] : server_peer_sessions_) {
-            sessions.push_back(sess);
+        {
+            std::lock_guard lock(mutex_);
+            sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
+            for (auto& [_, sess] : client_peer_sessions_) {
+                sessions.push_back(std::move(sess));
+            }
+            for (auto& [_, sess] : server_peer_sessions_) {
+                sessions.push_back(std::move(sess));
+            }
+            client_peer_sessions_.clear();
+            server_peer_sessions_.clear();
         }
         for (const auto& sess : sessions) {
             sess->Disconnect();
         }
-
-        client_peer_sessions_.clear();
-        server_peer_sessions_.clear();
+        // An accept after the clear stays in the map until member teardown. Shutdown below stops
+        // the server loop first, so its destructor does not wait on the packet thread.
         sessions.clear();
 
         if (server_endpoint_ != nullptr) {
