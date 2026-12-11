@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -65,7 +66,11 @@ namespace moq::fabric {
         /// Install callbacks. Called after the session is owned by the engine map.
         void Attach(const std::shared_ptr<QuicConnection>& connection);
 
-        PeerSessionId GetSessionId() const { return connection_ ? connection_->Id() : 0; }
+        PeerSessionId GetSessionId() const
+        {
+            const auto connection = Connection();
+            return connection ? connection->Id() : 0;
+        }
 
         /// Accepted when this session was created for an inbound connection.
         bool Inbound() const { return is_inbound_; }
@@ -174,7 +179,10 @@ namespace moq::fabric {
         std::vector<PendingData> TakePending(SubscribeNodeSetId sns_id);
 
       private:
-        bool IsUsable() const { return connection_ != nullptr && !connection_closed_; }
+        std::shared_ptr<QuicConnection> Connection() const;
+        /// The connection until the transport closes, else null.
+        std::shared_ptr<QuicConnection> UsableConnection() const;
+        bool IsUsable() const { return UsableConnection() != nullptr; }
 
         void SendConnect();
         void SendConnectOk() const;
@@ -206,7 +214,7 @@ namespace moq::fabric {
         StatusValue status_{ StatusValue::kConnecting };
 
         bool is_inbound_{ false };
-        bool connection_closed_{ false };
+        std::atomic<bool> connection_closed_{ false };
 
         /// Fabric-session metric. Zero leaves the node metric unchanged.
         std::atomic<std::uint64_t> session_metric_{ 0 };
@@ -216,7 +224,6 @@ namespace moq::fabric {
         SubscribeNodeSetId last_sns_id_{ 0 };
 
         std::shared_ptr<QuicStream> control_stream_;
-        std::optional<std::uint64_t> control_stream_id_;
         std::atomic<bool> control_stream_open_{ false };
         /// Object streams received from this peer that have not closed.
         std::atomic<std::uint64_t> open_rx_streams_{ 0 };
@@ -225,6 +232,9 @@ namespace moq::fabric {
         std::map<std::uint64_t, std::vector<uint8_t>> rx_pending_;
         std::map<SubscribeNodeSetId, std::vector<PendingData>> pending_data_;
 
+        /// Guards connection_ and control_stream_. Teardown and application threads change them while the
+        /// packet thread reads them. Held only to copy or assign.
+        mutable std::mutex connection_mutex_;
         std::shared_ptr<QuicConnection> connection_;
     };
 

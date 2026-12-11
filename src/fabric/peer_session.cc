@@ -43,7 +43,11 @@ namespace moq::fabric {
 
     void PeerSession::Disconnect()
     {
-        auto connection = std::move(connection_);
+        std::shared_ptr<QuicConnection> connection;
+        {
+            std::lock_guard lock(connection_mutex_);
+            connection = std::move(connection_);
+        }
         if (!connection) {
             return;
         }
@@ -55,6 +59,17 @@ namespace moq::fabric {
         if (!is_inbound_) {
             connection->StopEndpoint();
         }
+    }
+
+    std::shared_ptr<QuicConnection> PeerSession::Connection() const
+    {
+        std::lock_guard lock(connection_mutex_);
+        return connection_;
+    }
+
+    std::shared_ptr<QuicConnection> PeerSession::UsableConnection() const
+    {
+        return connection_closed_ ? nullptr : Connection();
     }
 
     QuicConnection::Handlers PeerSession::Handlers()
@@ -103,7 +118,7 @@ namespace moq::fabric {
 
     PeerSnapshot PeerSession::Snapshot()
     {
-        auto connection = connection_;
+        const auto connection = Connection();
         if (connection) {
             metrics_.srtt_us = connection->RttUs();
         }
@@ -197,8 +212,10 @@ namespace moq::fabric {
         rx_stream_headers_.clear();
         rx_pending_.clear();
         controL_msg_buffer_.clear();
-        control_stream_.reset();
-        control_stream_id_.reset();
+        {
+            std::lock_guard lock(connection_mutex_);
+            control_stream_.reset();
+        }
         control_stream_open_.store(false);
         open_rx_streams_.store(0);
     }
@@ -226,14 +243,17 @@ namespace moq::fabric {
             return;
         }
 
-        if (connection_) {
-            connection_->SetHandlers({});
-            connection_->Close();
+        std::shared_ptr<QuicConnection> previous;
+        {
+            std::lock_guard lock(connection_mutex_);
+            previous = std::move(connection_);
+            control_stream_ = nullptr;
         }
-        connection_ = nullptr;
+        if (previous) {
+            previous->SetHandlers({});
+            previous->Close();
+        }
         connection_closed_ = false;
-        control_stream_ = nullptr;
-        control_stream_id_.reset();
         control_stream_open_.store(false);
         open_rx_streams_.store(0);
 
@@ -241,8 +261,9 @@ namespace moq::fabric {
         rx_stream_headers_.clear();
         rx_pending_.clear();
 
+        std::shared_ptr<QuicConnection> connection;
         try {
-            connection_ = QuicEndpoint::Dial(
+            connection = QuicEndpoint::Dial(
               config_.tls_cert_filename, config_.tls_key_filename, peer_host_, peer_port_, Handlers());
         } catch (const std::exception& e) {
             SPDLOG_LOGGER_ERROR(LOGGER, "Failed to connect to peer {}:{} ({})", peer_host_, peer_port_, e.what());
@@ -250,31 +271,39 @@ namespace moq::fabric {
             return;
         }
 
-        if (!connection_) {
+        if (!connection) {
             SPDLOG_LOGGER_ERROR(LOGGER, "Failed to connect to peer {}:{}", peer_host_, peer_port_);
             status_ = StatusValue::kDisconnected;
             return;
         }
 
-        SPDLOG_LOGGER_DEBUG(LOGGER, "Created peer session {}", connection_->Id());
+        {
+            std::lock_guard lock(connection_mutex_);
+            connection_ = connection;
+        }
+        SPDLOG_LOGGER_DEBUG(LOGGER, "Created peer session {}", connection->Id());
     }
 
     void PeerSession::Begin()
     {
-        if (connection_ && !is_inbound_) {
-            connection_->Start();
+        if (const auto connection = Connection(); connection && !is_inbound_) {
+            connection->Start();
         }
     }
 
     void PeerSession::SetConnection(std::shared_ptr<QuicConnection> connection)
     {
+        std::lock_guard lock(connection_mutex_);
         connection_ = std::move(connection);
     }
 
     void PeerSession::Attach(const std::shared_ptr<QuicConnection>& connection)
     {
-        connection_ = connection;
-        connection_->SetHandlers(Handlers());
+        {
+            std::lock_guard lock(connection_mutex_);
+            connection_ = connection;
+        }
+        connection->SetHandlers(Handlers());
     }
 
     SubscribeNodeSetId PeerSession::NextSnsId()
@@ -413,44 +442,40 @@ namespace moq::fabric {
 
     std::shared_ptr<QuicStream> PeerSession::CreateStream(uint8_t priority) const
     {
-        if (!IsUsable()) {
-            return nullptr;
-        }
-
-        return connection_->OpenUnidirectional(priority);
+        const auto connection = UsableConnection();
+        return connection ? connection->OpenUnidirectional(priority) : nullptr;
     }
 
     void PeerSession::OnConnectionThread(std::function<void()> fn) const
     {
-        if (!IsUsable()) {
-            return;
+        if (const auto connection = UsableConnection()) {
+            connection->Invoke(std::move(fn));
         }
-        connection_->Invoke(std::move(fn));
     }
 
     void PeerSession::Defer(std::function<void()> fn) const
     {
-        if (!IsUsable()) {
-            return;
+        if (const auto connection = UsableConnection()) {
+            connection->Post(std::move(fn));
         }
-        connection_->Post(std::move(fn));
     }
 
     void PeerSession::CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag)
     {
-        if (!IsUsable() || stream == nullptr) {
+        const auto connection = UsableConnection();
+        if (!connection || stream == nullptr) {
             return;
         }
 
         switch (flag) {
             case StreamClose::kFin:
-                connection_->Send(stream->id, {}, true);
+                connection->Send(stream->id, {}, true);
                 break;
             case StreamClose::kReset:
-                connection_->Reset(stream->id);
+                connection->Reset(stream->id);
                 break;
             case StreamClose::kStopSending:
-                connection_->StopSending(stream->id);
+                connection->StopSending(stream->id);
                 break;
         }
     }
@@ -482,11 +507,14 @@ namespace moq::fabric {
         (void)priority;
         (void)ttl;
 
-        if (status_ != StatusValue::kConnected || !IsUsable())
+        if (status_ != StatusValue::kConnected)
+            return;
+        const auto connection = UsableConnection();
+        if (!connection)
             return;
 
         if (!eflags.reliable) {
-            connection_->SendDatagram(*data);
+            connection->SendDatagram(*data);
             return;
         }
 
@@ -494,18 +522,25 @@ namespace moq::fabric {
             return;
         }
 
-        connection_->Send(stream->id, *data, eflags.close_stream);
+        connection->Send(stream->id, *data, eflags.close_stream);
     }
 
     void PeerSession::SendControl(std::vector<uint8_t> msg) const
     {
-        if (!IsUsable() || control_stream_ == nullptr) {
+        std::shared_ptr<QuicConnection> connection;
+        std::shared_ptr<QuicStream> control;
+        {
+            std::lock_guard lock(connection_mutex_);
+            connection = connection_;
+            control = control_stream_;
+        }
+        if (!connection || connection_closed_ || control == nullptr) {
             SPDLOG_LOGGER_DEBUG(
               LOGGER, "No control stream for peer conn_id {}, dropping control message", GetSessionId());
             return;
         }
 
-        connection_->Send(control_stream_->id, msg, false);
+        connection->Send(control->id, msg, false);
     }
 
     void PeerSession::SendSns(const SubscribeNodeSet& sns, bool withdraw) const
@@ -586,8 +621,8 @@ namespace moq::fabric {
 
         // Close() releases the connection, which picoquic uses until the stream callback returns.
         // Close() also detaches the picoquic callback. This task reports the close in its place.
-        Defer([self = shared_from_this(), connection = connection_] {
-            if (self->connection_ != connection || !self->IsUsable()) {
+        Defer([self = shared_from_this(), connection = Connection()] {
+            if (self->Connection() != connection || !self->IsUsable()) {
                 return;
             }
             connection->Close();
@@ -794,8 +829,9 @@ namespace moq::fabric {
 
     void PeerSession::OnReady()
     {
+        const auto connection = Connection();
         const auto conn_id = GetSessionId();
-        metrics_.srtt_us = connection_ ? connection_->RttUs() : 0;
+        metrics_.srtt_us = connection ? connection->RttUs() : 0;
 
         if (is_inbound_) {
             SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is ready", conn_id);
@@ -808,9 +844,12 @@ namespace moq::fabric {
         }
 
         SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is ready, sending connect message", conn_id);
-        control_stream_ = connection_->OpenBidirectional(0);
-        if (control_stream_) {
-            control_stream_id_ = control_stream_->id;
+        const auto control = connection ? connection->OpenBidirectional(0) : nullptr;
+        if (control) {
+            {
+                std::lock_guard lock(connection_mutex_);
+                control_stream_ = control;
+            }
             control_stream_open_.store(true);
         }
         SendConnect();
@@ -818,10 +857,9 @@ namespace moq::fabric {
 
     void PeerSession::OnTransportClosed()
     {
-        if (connection_closed_) {
+        if (connection_closed_.exchange(true)) {
             return;
         }
-        connection_closed_ = true;
         status_ = StatusValue::kDisconnected;
         metrics_.connect_time_us = 0;
         const auto session_id = GetSessionId();
@@ -835,9 +873,9 @@ namespace moq::fabric {
         // before this callback returns to picoquic. A posted keep-alive is released
         // from the packet loop's Drain(), after that callback has returned. Destroying
         // the session here would free the connection while picoquic can still call it.
-        if (connection_) {
+        if (const auto connection = Connection()) {
             auto keep = shared_from_this();
-            connection_->Post([keep]() mutable { keep.reset(); });
+            connection->Post([keep]() mutable { keep.reset(); });
         }
     }
 
@@ -849,10 +887,13 @@ namespace moq::fabric {
         }
 
         if (bidirectional) {
-            control_stream_ = std::make_shared<QuicStream>();
-            control_stream_->id = stream_id;
-            control_stream_->bidirectional = true;
-            control_stream_id_ = stream_id;
+            auto control = std::make_shared<QuicStream>();
+            control->id = stream_id;
+            control->bidirectional = true;
+            {
+                std::lock_guard lock(connection_mutex_);
+                control_stream_ = std::move(control);
+            }
             control_stream_open_.store(true);
 
             if (!data.empty()) {
@@ -913,9 +954,15 @@ namespace moq::fabric {
         const auto conn_id = GetSessionId();
         const bool had_pending = rx_pending_.erase(stream_id) != 0;
 
-        if (control_stream_ != nullptr && control_stream_id_.has_value() && *control_stream_id_ == stream_id) {
-            control_stream_ = nullptr;
-            control_stream_id_.reset();
+        bool control_closed = false;
+        {
+            std::lock_guard lock(connection_mutex_);
+            if (control_stream_ != nullptr && control_stream_->id == stream_id) {
+                control_stream_ = nullptr;
+                control_closed = true;
+            }
+        }
+        if (control_closed) {
             control_stream_open_.store(false);
         }
 
