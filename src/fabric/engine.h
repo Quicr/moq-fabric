@@ -154,6 +154,8 @@ namespace moq::fabric {
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
         void PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw = false);
         std::shared_ptr<PeerSession> GetPeerSession(PeerSessionId peer_session_id);
+        /// Null when neither map holds the id. Takes mutex_. Call it without either engine lock held.
+        std::shared_ptr<PeerSession> FindPeerSession(PeerSessionId peer_session_id);
 
         /**
          * @brief Point new streams for one subscriber node at the peer now selected as best

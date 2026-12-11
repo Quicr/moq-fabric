@@ -791,7 +791,7 @@ namespace moq::fabric {
         }
 
         if (stash) {
-            if (auto peer_sess = GetPeerSession(peer_session_id)) {
+            if (auto peer_sess = FindPeerSession(peer_session_id)) {
                 peer_sess->StashPending(PeerSession::PendingData{
                   is_new_stream, stream_id, data_header, std::move(data), data_offset, eflags });
             }
@@ -884,35 +884,30 @@ namespace moq::fabric {
                         // Keep the original object so the next subscribe refresh sends it.
                         // A live egress retries on a later turn; this callback is already on the
                         // packet thread, so posting (not invoking) avoids running the retry inline.
-                        try {
-                            if (auto ingress = GetPeerSession(peer_session_id)) {
-                                ingress->StashPending(PeerSession::PendingData{
-                                  is_new_stream, stream_id, data_header, data, data_offset, eflags });
-                                if (open_attempts < 2) {
-                                    const auto sns_id = data_header.sns_id;
-                                    const auto next = open_attempts + 1;
-                                    step.session->Defer([this, peer_session_id, sns_id, next] {
-                                        std::shared_ptr<PeerSession> ingress_again;
-                                        try {
-                                            ingress_again = GetPeerSession(peer_session_id);
-                                        } catch (const std::invalid_argument&) {
-                                            return;
-                                        }
-                                        auto pending = ingress_again->TakePending(sns_id);
-                                        for (auto& item : pending) {
-                                            ForwardPeerData(peer_session_id,
-                                                            item.is_new_stream,
-                                                            item.stream_id,
-                                                            item.header,
-                                                            item.data,
-                                                            item.data_offset,
-                                                            item.flags,
-                                                            next);
-                                        }
-                                    });
-                                }
+                        if (auto ingress = FindPeerSession(peer_session_id)) {
+                            ingress->StashPending(PeerSession::PendingData{
+                              is_new_stream, stream_id, data_header, data, data_offset, eflags });
+                            if (open_attempts < 2) {
+                                const auto sns_id = data_header.sns_id;
+                                const auto next = open_attempts + 1;
+                                step.session->Defer([this, peer_session_id, sns_id, next] {
+                                    const auto ingress_again = FindPeerSession(peer_session_id);
+                                    if (!ingress_again) {
+                                        return;
+                                    }
+                                    auto pending = ingress_again->TakePending(sns_id);
+                                    for (auto& item : pending) {
+                                        ForwardPeerData(peer_session_id,
+                                                        item.is_new_stream,
+                                                        item.stream_id,
+                                                        item.header,
+                                                        item.data,
+                                                        item.data_offset,
+                                                        item.flags,
+                                                        next);
+                                    }
+                                });
                             }
-                        } catch (const std::invalid_argument&) {
                         }
                         return;
                     }
@@ -1857,6 +1852,18 @@ namespace moq::fabric {
         }
 
         throw std::invalid_argument("Peer session id does not exist");
+    }
+
+    std::shared_ptr<PeerSession> Engine::FindPeerSession(const PeerSessionId peer_session_id)
+    {
+        std::lock_guard lock(mutex_);
+        if (const auto it = server_peer_sessions_.find(peer_session_id); it != server_peer_sessions_.end()) {
+            return it->second;
+        }
+        if (const auto it = client_peer_sessions_.find(peer_session_id); it != client_peer_sessions_.end()) {
+            return it->second;
+        }
+        return nullptr;
     }
 
     void Engine::SendKnownNodes(PeerSession& peer_session)
