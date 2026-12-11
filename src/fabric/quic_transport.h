@@ -101,6 +101,10 @@ namespace moq::fabric {
 
         int OnEvent(uint64_t stream_id, uint8_t* bytes, size_t length, picoquic_call_back_event_t event);
         void Run(std::function<void()> fn);
+        // Armed from Close(). Runs on the packet thread after each send until the close
+        // datagram has been written, then once more so the socket stays open for that write.
+        struct CloseFlush;
+        void WatchCloseSend(const std::shared_ptr<CloseFlush>& flush);
         // Runs inline on this connection's network thread. Otherwise queues the work and returns.
         // Waiting here deadlocks when two relays forward to each other from their QUIC callbacks.
         void Dispatch(std::function<void()> fn);
