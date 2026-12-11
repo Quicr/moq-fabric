@@ -273,7 +273,7 @@ CONNECT_RESPONSE {
 | 1 | Connect error. Node information is omitted |
 | 2 | Not authorized. Node information is omitted |
 
-A non-zero code is parsed and the handshake stops. The library does not send code 1 or 2.
+On a non-zero code, the dialer closes the session and dials again on its next check. The library does not send code 1 or 2.
 
 ### Node information
 
