@@ -351,13 +351,19 @@ namespace {
         /// Calls Subscribe from inside OnPeerTrack for every track a peer announces.
         void SubscribeFromCallback() { app_.subscribe_on_track = true; }
 
-        /// Calls Peers() from inside OnPeerUp.
+        /// Calls Peers() from inside OnPeerUp and OnPeerStreamClosed.
         void SnapshotFromCallback() { app_.snapshot_on_up = true; }
 
         int CallbackSnapshots()
         {
             std::lock_guard lock(app_.mu);
             return app_.callback_snapshots;
+        }
+
+        bool WaitStreamClosedSnapshot(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] { return app_.stream_closed_snapshots > 0; });
         }
 
         bool WaitPeersUp(int target, std::chrono::milliseconds timeout)
@@ -592,6 +598,7 @@ namespace {
             std::atomic<bool> subscribe_on_track{ false };
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
+            int stream_closed_snapshots{ 0 };
 
             bool HasTrack(const TrackName& name) const
             {
@@ -615,6 +622,18 @@ namespace {
                 {
                     std::lock_guard lock(mu);
                     ++peers_up;
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerStreamClosed(std::uint64_t, std::uint64_t, std::uint64_t, bool) override
+            {
+                if (snapshot_on_up && peers != nullptr) {
+                    const auto snapshot = peers->Peers();
+                    std::lock_guard lock(mu);
+                    if (!snapshot.empty()) {
+                        ++stream_closed_snapshots;
+                    }
                 }
                 cv.notify_all();
             }
@@ -1188,6 +1207,27 @@ TEST_CASE("Delegate callbacks can call back into the peer manager")
     CHECK(BytesAsText(listener.Payload(PeerManager::HashTrack(b_track))) == "from-b");
     CHECK(dialer.CallbackSnapshots() >= 1);
     CHECK(listener.CallbackSnapshots() >= 1);
+}
+
+TEST_CASE("A stream-closed callback can call back into the peer manager")
+{
+    const TestIdentity identity;
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    subscriber.SnapshotFromCallback();
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    Exchange(publisher, track, Bytes("start"), subscriber, MakeTrack("edge-sub", "live"), Bytes("unused"));
+
+    publisher.Send(hash, DataType::kNewStream, 2, Bytes("group-2"));
+    publisher.EndGroup(hash, 2);
+    REQUIRE(subscriber.WaitBytes(hash, "group-2", kWait));
+    REQUIRE_MESSAGE(subscriber.WaitStreamClosedSnapshot(kWait), "OnPeerStreamClosed did not take a snapshot");
+
+    publisher.Send(hash, DataType::kNewStream, 3, Bytes("group-3"));
+    REQUIRE_MESSAGE(subscriber.WaitBytes(hash, "group-3", kWait), "subscriber stopped after the stream closed");
 }
 
 TEST_CASE("Application threads call the peer manager while the peer restarts")
