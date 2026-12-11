@@ -334,12 +334,20 @@ namespace moq::fabric {
                 if (!closed_notified_) {
                     closed_notified_ = true;
                     closing_ = true;
-                    cnx_ = nullptr;
+                    // Drop our callback before the session can release this object.
+                    // picoquic reports application close while the connection is still
+                    // in the context, then reports close again when it deletes it.
+                    if (cnx_ != nullptr) {
+                        picoquic_set_callback(cnx_, nullptr, nullptr);
+                        cnx_ = nullptr;
+                    }
                     auto self = shared_from_this();
                     if (handlers.on_closed) {
                         handlers.on_closed();
                     }
-                    endpoint_->Release(id_);
+                    if (endpoint_) {
+                        endpoint_->Release(id_);
+                    }
                     (void)self;
                 }
                 break;

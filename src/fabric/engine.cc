@@ -2200,11 +2200,11 @@ namespace moq::fabric {
         SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} closed", session_id);
 
         /*
-         * The connection's handlers hold only a weak reference to the session (see PeerSession::Handlers()),
-         * so dropping peer_sess at the end of this function destroys the session and releases its connection.
-         * The session's own disconnect notification is not guaranteed to be delivered before that happens, so
-         * report it here only when the session has not already seen the status change, to avoid withdrawing
-         * the peer's info twice.
+         * Handlers hold only a weak reference to the session (see PeerSession::Handlers()).
+         * This callback still owns a shared_ptr, and OnTransportClosed posts another so
+         * Drain() runs the destructor after picoquic returns. Dropping peer_sess here does
+         * not free the session on this stack. Report the status only when the session has
+         * not already seen it, to avoid withdrawing the peer's info twice.
          */
         if (peer_sess->Status() != PeerSession::StatusValue::kDisconnected) {
             SessionChanged(session_id, PeerSession::StatusValue::kDisconnected, peer_sess->remote_node_info_);

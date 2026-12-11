@@ -811,6 +811,15 @@ namespace moq::fabric {
         if (is_inbound_) {
             manager_.PeerConnectionClosed(session_id);
         }
+
+        // Handlers hold only a weak_ptr, and PeerConnectionClosed drops the map entry
+        // before this callback returns to picoquic. A posted keep-alive is released
+        // from the packet loop's Drain(), after that callback has returned. Destroying
+        // the session here would free the connection while picoquic can still call it.
+        if (connection_) {
+            auto keep = shared_from_this();
+            connection_->Post([keep]() mutable { keep.reset(); });
+        }
     }
 
     void PeerSession::OnStream(uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin)
