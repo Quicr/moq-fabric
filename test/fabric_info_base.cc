@@ -44,16 +44,7 @@ TEST_CASE("Add/Remove Announces")
         ib->AddAnnounce(ai);
     }
 
-    // With 30 announces each with a unique full namespace path, we expect 30*5=150 prefix hash keys
-    // (each announce has 5 namespace levels, so 5 prefix paths)
-    // But after removing duplicates through the set, we get 34 unique prefix hashes
-    CHECK_EQ(ib->prefix_lookup_announces_.size(), 34);
-    // Verify entries exist
-    int total_hashes = 0;
-    for (const auto& [_, v] : ib->prefix_lookup_announces_) {
-        total_hashes += v.size();
-    }
-    CHECK_GT(total_hashes, 0);
+    CHECK_EQ(ib->announces_.size(), 30);
 
     // Remove first and last 5
     for (int i = 0; i < 5; i++) {
@@ -77,15 +68,7 @@ TEST_CASE("Add/Remove Announces")
         ib->RemoveAnnounce(ai);
     }
 
-    // After removing 10 announces (first 5 and last 5), we should have 20 left
-    // Prefix lookup should still have entries for those 20
-    CHECK_GT(ib->prefix_lookup_announces_.size(), 0);
-    int total_remaining = 0;
-    for (const auto& [_, v] : ib->prefix_lookup_announces_) {
-        total_remaining += v.size();
-    }
-    // Should have at most 20 announces referenced
-    CHECK_LE(total_remaining, 20 * 5); // Each announce creates up to 5 prefix hashes
+    CHECK_EQ(ib->announces_.size(), 20);
 
     // Remove from info base
     for (const auto& fn : full_names) {
@@ -98,43 +81,7 @@ TEST_CASE("Add/Remove Announces")
         ib->RemoveAnnounce(ai);
     }
 
-    CHECK(ib->prefix_lookup_announces_.empty());
-}
-
-TEST_CASE("Prefix match announces")
-{
-    using namespace moq::fabric;
-
-    const auto full_names = GenerateFullTrackNames(30);
-    std::shared_ptr<ForwardingBase> ib = std::make_shared<ForwardingBase>();
-
-    // Add to info base
-    for (const auto& fn : full_names) {
-        const auto fn_hash = TrackHash(fn);
-        AnnounceInfo ai;
-        ai.track.fullname_hash = fn_hash.track_fullname_hash;
-        ai.track.name_space = fn.name_space, ai.track.name = fn.name;
-        ai.track.source_node_id = 0x12345678;
-
-        ib->AddAnnounce(ai);
-    }
-
-    const auto ns1 = NameSpace{ "first"s, "second"s, "third"s, "final namespace tuple"s, "invalid"s };
-    const auto ns2 = NameSpace{ "first"s, "second"s, "third"s };
-    const auto ns3 = NameSpace{ "first"s, "second"s };
-    const auto ns4 = NameSpace{ "first"s };
-
-    auto result = ib->GetAnnounceIds(ScopeId{}, ns1, {}, false);
-    CHECK_EQ(result.size(), 0);
-
-    result = ib->GetAnnounceIds(ScopeId{}, ns2, {}, false);
-    CHECK_EQ(result.size(), 1);
-
-    result = ib->GetAnnounceIds(ScopeId{}, ns3, {}, false);
-    CHECK_EQ(result.size(), 1);
-
-    result = ib->GetAnnounceIds(ScopeId{}, ns4, {}, false);
-    CHECK_EQ(result.size(), 1);
+    CHECK(ib->announces_.empty());
 }
 
 TEST_CASE("Announce withdraw is per session")
@@ -158,13 +105,11 @@ TEST_CASE("Announce withdraw is per session")
     CHECK(base.AddAnnounce(track, 1));
     CHECK_FALSE(base.AddAnnounce(track, 2));
     CHECK_FALSE(base.RemoveAnnounce(track, 1));
-    CHECK_EQ(base.GetAnnounceIds(ScopeId{}, full.name_space, full.name, true).size(), 1);
-    CHECK_FALSE(base.prefix_lookup_announces_.empty());
+    CHECK_EQ(base.announces_.size(), 1);
 
     CHECK_FALSE(base.RemoveAnnounce(track, 9));
     CHECK(base.RemoveAnnounce(track, 2));
     CHECK(base.announces_.empty());
-    CHECK(base.prefix_lookup_announces_.empty());
 
     CHECK(base.AddAnnounce(track, 1));
     CHECK_FALSE(base.AddAnnounce(track, 2));
@@ -195,7 +140,6 @@ TEST_CASE("Announce withdraw is per session")
     CHECK_FALSE(base.announces_.empty());
     CHECK(base.RemoveAnnounce(track));
     CHECK(base.announces_.empty());
-    CHECK(base.prefix_lookup_announces_.empty());
 }
 
 TEST_CASE("Announces with the same name in two scopes are separate")
@@ -206,7 +150,6 @@ TEST_CASE("Announces with the same name in two scopes are separate")
     const auto hash = TrackHash(full);
     const ScopeId scope_1{ 1 };
     const ScopeId scope_2{ 2 };
-    const ScopeId scope_3{ 3 };
 
     AnnounceInfo scope_a;
     scope_a.track.fullname_hash = hash.track_fullname_hash;
@@ -224,23 +167,17 @@ TEST_CASE("Announces with the same name in two scopes are separate")
     CHECK(base.AddAnnounce(scope_b, 1));
     CHECK_EQ(base.announces_.size(), 2);
 
-    CHECK_EQ(base.GetAnnounceIds(scope_1, full.name_space, full.name, true), std::set<NodeIdValueType>{ 7 });
-    CHECK_EQ(base.GetAnnounceIds(scope_2, full.name_space, full.name, true), std::set<NodeIdValueType>{ 8 });
-    CHECK(base.GetAnnounceIds(scope_3, full.name_space, full.name, true).empty());
-
-    const auto prefix = NameSpace{ "a"s, "b"s };
-    CHECK_EQ(base.GetAnnounceIds(scope_1, prefix, {}, false), std::set<NodeIdValueType>{ 7 });
-    CHECK_EQ(base.GetAnnounceIds(scope_2, prefix, {}, false), std::set<NodeIdValueType>{ 8 });
-    CHECK(base.GetAnnounceIds(scope_3, prefix, {}, false).empty());
+    const TrackKey key_1{ scope_1, hash.track_fullname_hash };
+    const TrackKey key_2{ scope_2, hash.track_fullname_hash };
+    CHECK(base.announces_.at(key_1).contains(7));
+    CHECK(base.announces_.at(key_2).contains(8));
 
     CHECK(base.RemoveAnnounce(scope_a, 1));
-    CHECK(base.GetAnnounceIds(scope_1, prefix, {}, false).empty());
-    CHECK_EQ(base.GetAnnounceIds(scope_2, prefix, {}, false), std::set<NodeIdValueType>{ 8 });
-    CHECK_EQ(base.GetAnnounceIds(scope_2, full.name_space, full.name, true), std::set<NodeIdValueType>{ 8 });
+    CHECK_FALSE(base.announces_.contains(key_1));
+    CHECK(base.announces_.at(key_2).contains(8));
 
     CHECK(base.RemoveAnnounce(scope_b, 1));
     CHECK(base.announces_.empty());
-    CHECK(base.prefix_lookup_announces_.empty());
 }
 
 TEST_CASE("Subscribes with the same name in two scopes are separate")

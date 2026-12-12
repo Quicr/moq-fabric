@@ -204,28 +204,6 @@ namespace moq::fabric {
         void DropLearnedAnnounces(NodeIdValueType self);
 
         /**
-         * @brief Get matching (prefix matched) announce source node Ids
-         *
-         * @details Will return the node ids of the o-relay(s) that have publishers that prefix match
-         *      the namespace. If name has value, then the name will be used to return a full match on
-         *      namespace and name. If exact is true, then the only node ids return will be exact match
-         *      on namespace and name. If exact is false, then node ids will be returned matching
-         *      the name_space as a prefix lookup.
-         *
-         * @param scope_id         Only announces in this scope match
-         * @param name_space        Namespace or prefix namespace used to prefix match announces to find ids
-         * @param name              Zero len if no name. If present, the name_space and name will be used
-         * @param exact             True to indicate full namespace and name match. Name MUST be defined
-         *                          False indicates return all matching name_space when name is not an exact match
-         *
-         * @returns a set of announce source node Ids
-         */
-        std::set<NodeIdValueType> GetAnnounceIds(ScopeId scope_id,
-                                                 NameSpace name_space,
-                                                 std::vector<uint8_t> name,
-                                                 bool exact);
-
-        /**
          * @brief Gets the best peer session for given node id
          */
         std::weak_ptr<PeerSession> GetBestPeerSession(NodeIdValueType node_id);
@@ -422,20 +400,6 @@ namespace moq::fabric {
         std::map<TrackKey, std::map<NodeIdValueType, AnnounceInfo>> announces_;
 
         /**
-         * @brief State map of prefix matchable tuple hashes to full announce namespace/name hash
-         *
-         * @details Announces are indexed by the full hash of all tuples and name. In order to
-         *      do prefix matching, each tuple needs to be evaulated from first to last.  Using a hash
-         *      of the tuple results in a complex nested map with varialble number of tuple (sub maps).  This
-         *      degrades performance and memory.  This second map is used for fast lookup supporting prefix
-         *      matching by hashing each tuple using the combined hash of the previous tuples.  This produces
-         *      a flat table of namespace tuple hashes that can be looked up using O(1) to find the prefix hash
-         *      that matches the lookup prefix hash.  The vaule is a set of full hash values to be used
-         *      to find in the announces_ state map. Keyed by scope first, so a prefix matches only inside one scope.
-         */
-        std::map<std::pair<ScopeId, std::uint64_t>, std::set<TrackKey>> prefix_lookup_announces_;
-
-        /**
          * @brief Nodes by peer session id
          * @details This map is updated whenever nodes_ is updated. It's used when cleaning up the other node tables
          *   on peer disconnect/cleanup.
@@ -468,10 +432,6 @@ namespace moq::fabric {
 
         bool StoreAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id);
         bool ClearAnnounce(const AnnounceInfo& announce_info, std::optional<PeerSessionId> session_id);
-        void IndexAnnouncePrefix(const AnnounceInfo& announce_info);
-        void UnindexAnnouncePrefix(const AnnounceInfo& announce_info);
-
-        static std::vector<std::size_t> PrefixHashNamespaceTuples(const NameSpace& name_space);
         void NoteSourceUnreachableUnlocked(NodeIdValueType source, std::chrono::steady_clock::time_point now);
         void NoteSourceReachableUnlocked(NodeIdValueType source);
         void ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::time_point now);
