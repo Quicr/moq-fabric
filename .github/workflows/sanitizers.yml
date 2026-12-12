@@ -16,6 +16,8 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # moq-fabric's own data races still fail the TSAN lane (#51).
+    continue-on-error: ${{ matrix.sanitizer == 'thread' }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,9 +25,13 @@ jobs:
           - name: ASAN+UBSAN
             sanitizer: address
             flags: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+          - name: TSAN
+            sanitizer: thread
+            flags: -fsanitize=thread -fno-omit-frame-pointer
     env:
       ASAN_OPTIONS: detect_leaks=1
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      TSAN_OPTIONS: halt_on_error=0:second_deadlock_stack=1:suppressions=${{ github.workspace }}/test/tsan.supp
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,6 +40,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config libssl-dev
+
+      # TSAN fails with "unexpected memory mapping" at the runner's default ASLR entropy.
+      # The build runs the test binary too, to discover its cases.
+      - name: Reduce ASLR entropy
+        if: matrix.sanitizer == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
 
       # The flags also reach the fetched dependencies, so they are instrumented too.
       - name: Configure
