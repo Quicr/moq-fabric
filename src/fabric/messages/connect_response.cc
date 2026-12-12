@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "connect_response.h"
+#include "fabric/byte_reader.h"
 
 namespace moq::fabric {
 
@@ -14,14 +15,12 @@ namespace moq::fabric {
 
     ConnectResponse::ConnectResponse(std::span<uint8_t const> serialized_data)
     {
-        auto it = serialized_data.begin();
+        ByteReader reader(serialized_data);
 
-        error = static_cast<ProtocolError>(ValueOf<uint16_t>({ it, it + 2 }));
-        it += 2;
+        error = static_cast<ProtocolError>(reader.Read<uint16_t>());
 
         if (error == ProtocolError::kNoError) {
-            std::span<const uint8_t> data(it, serialized_data.end());
-            node_info = NodeInfo(data);
+            node_info = NodeInfo(reader.ReadRest());
         }
     }
 

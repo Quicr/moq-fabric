@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "connect.h"
+#include "fabric/byte_reader.h"
 
 namespace moq::fabric {
 
@@ -20,12 +21,10 @@ namespace moq::fabric {
 
     Connect::Connect(std::span<uint8_t const> serialized_data)
     {
-        auto it = serialized_data.begin();
+        ByteReader reader(serialized_data);
 
-        mode = static_cast<PeerMode>(*it++);
-
-        std::span<const uint8_t> data(it, serialized_data.end());
-        node_info = NodeInfo(data);
+        mode = static_cast<PeerMode>(reader.Read<uint8_t>());
+        node_info = NodeInfo(reader.ReadRest());
     }
 
     std::vector<uint8_t>& operator<<(std::vector<uint8_t>& data, const Connect& connect)
