@@ -525,7 +525,7 @@ namespace moq::fabric {
         connection->Send(stream->id, *data, eflags.close_stream);
     }
 
-    void PeerSession::SendControl(std::vector<uint8_t> msg) const
+    bool PeerSession::SendControl(std::vector<uint8_t> msg) const
     {
         std::shared_ptr<QuicConnection> connection;
         std::shared_ptr<QuicStream> control;
@@ -537,10 +537,11 @@ namespace moq::fabric {
         if (!connection || connection_closed_ || control == nullptr) {
             SPDLOG_LOGGER_DEBUG(
               LOGGER, "No control stream for peer conn_id {}, dropping control message", GetSessionId());
-            return;
+            return false;
         }
 
         connection->Send(control->id, msg, false);
+        return true;
     }
 
     void PeerSession::SendSns(const SubscribeNodeSet& sns, bool withdraw) const
@@ -590,6 +591,13 @@ namespace moq::fabric {
         SPDLOG_LOGGER_DEBUG(LOGGER, "Sending node info id: {}", NodeId().Value(node_info.id));
 
         SendControl(node_info.Serialize(true, withdraw));
+    }
+
+    bool PeerSession::SendRouted(std::vector<uint8_t> msg) const
+    {
+        if (status_ != StatusValue::kConnected)
+            return false;
+        return SendControl(std::move(msg));
     }
 
     void PeerSession::SendConnect()
@@ -760,6 +768,14 @@ namespace moq::fabric {
                         manager_.AnnounceInfoReceived(GetSessionId(), announce_info, true);
                         break;
                     }
+
+                    case MsgType::kTrackStatus:
+                    case MsgType::kTrackStatusOk:
+                    case MsgType::kRequestError:
+                        manager_.RoutedMessageReceived(
+                          static_cast<MsgType>(type),
+                          std::span{ controL_msg_buffer_.begin(), cursor_it + static_cast<std::ptrdiff_t>(data_len) });
+                        break;
 
                     default: {
                         SPDLOG_LOGGER_DEBUG(config_.logger, "Invalid message type {}", static_cast<int>(type));

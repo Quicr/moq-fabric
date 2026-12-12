@@ -26,7 +26,7 @@
 namespace moq::fabric {
 
     /// The number goes up by one with each wire-breaking change. It is not a release version.
-    constexpr char kAlpn[] = "moq-fabric-01";
+    constexpr char kAlpn[] = "moq-fabric-02";
     /// The peer closes with the TLS alert no_application_protocol when its ALPN differs.
     constexpr uint64_t kAlpnMismatch = PICOQUIC_TRANSPORT_CRYPTO_ERROR(120);
 

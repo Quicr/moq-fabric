@@ -121,6 +121,7 @@ endif()
 add_library(moq-fabric STATIC
     src/peer_manager.cc
     src/fabric/engine.cc
+    src/fabric/engine_requests.cc
     src/fabric/peer_session.cc
     src/fabric/quic_transport.cc
     src/fabric/forwarding_base.cc
@@ -128,6 +129,7 @@ add_library(moq-fabric STATIC
     src/fabric/messages/connect_response.cc
     src/fabric/messages/info_base.cc
     src/fabric/messages/node_info.cc
+    src/fabric/messages/request.cc
     src/fabric/messages/subscribe_node_set.cc
     src/fabric/messages/data_header.cc
 )

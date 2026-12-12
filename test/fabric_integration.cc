@@ -24,6 +24,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -285,6 +286,16 @@ namespace {
         return name;
     }
 
+    TrackName MakeNestedTrack(const std::vector<std::string_view>& tuples, std::string_view track)
+    {
+        TrackName name;
+        for (const auto tuple : tuples) {
+            name.name_space.push_back({ tuple.begin(), tuple.end() });
+        }
+        name.name.assign(track.begin(), track.end());
+        return name;
+    }
+
     // A bare hash converts to scope 0, so single-scope tests pass the hash alone.
     struct TrackId
     {
@@ -332,7 +343,8 @@ namespace {
               NodeType type,
               std::vector<std::pair<std::string, uint16_t>> peers,
               const TestIdentity& identity,
-              uint16_t port = 0)
+              uint16_t port = 0,
+              std::uint32_t request_timeout_ms = 5000)
           : port_(port != 0 ? port : EphemeralPort())
         {
             static std::atomic<int> logger_seq{ 0 };
@@ -345,6 +357,7 @@ namespace {
             config.tls_cert_filename = identity.cert();
             config.tls_key_filename = identity.key();
             config.check_interval_ms = 2000;
+            config.request_timeout_ms = request_timeout_ms;
 
             const auto logger_name = "itest-" + config.node_id + "-" + std::to_string(logger_seq.fetch_add(1));
             logger_ = spdlog::stdout_color_mt(logger_name);
@@ -654,6 +667,68 @@ namespace {
             });
         }
 
+        void AnswerTrackStatusWith(const TrackStatusOk& ok)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.status_reply = App::Reply::kAnswer;
+            app_.status_ok = ok;
+        }
+
+        void RejectTrackStatusWith(const RequestError& error)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.status_reply = App::Reply::kReject;
+            app_.status_error = error;
+        }
+
+        void IgnoreTrackStatus()
+        {
+            std::lock_guard lock(app_.mu);
+            app_.status_reply = App::Reply::kIgnore;
+        }
+
+        int TrackStatusRequests(const TrackName& name)
+        {
+            std::lock_guard lock(app_.mu);
+            return static_cast<int>(std::count_if(app_.status_requests.begin(),
+                                                  app_.status_requests.end(),
+                                                  [&](const TrackName& entry) { return SameTrack(entry, name); }));
+        }
+
+        PeerRequest LastTrackStatusRequest()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.last_status_request;
+        }
+
+        bool WaitTrackStatusRequest(const TrackName& name, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] {
+                return std::any_of(app_.status_requests.begin(),
+                                   app_.status_requests.end(),
+                                   [&](const TrackName& entry) { return SameTrack(entry, name); });
+            });
+        }
+
+        std::optional<TrackStatusOk> WaitTrackStatusOk(std::uint64_t request_id, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            if (!app_.cv.wait_for(lock, timeout, [&] { return app_.status_answers.contains(request_id); })) {
+                return std::nullopt;
+            }
+            return app_.status_answers.at(request_id);
+        }
+
+        std::optional<RequestError> WaitRequestError(std::uint64_t request_id, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            if (!app_.cv.wait_for(lock, timeout, [&] { return app_.request_errors.contains(request_id); })) {
+                return std::nullopt;
+            }
+            return app_.request_errors.at(request_id);
+        }
+
         std::string Debug()
         {
             std::lock_guard lock(app_.mu);
@@ -682,6 +757,20 @@ namespace {
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
+
+            enum class Reply
+            {
+                kAnswer,
+                kReject,
+                kIgnore,
+            };
+            Reply status_reply{ Reply::kAnswer };
+            TrackStatusOk status_ok;
+            RequestError status_error;
+            std::vector<TrackName> status_requests;
+            PeerRequest last_status_request;
+            std::map<std::uint64_t, TrackStatusOk> status_answers;
+            std::map<std::uint64_t, RequestError> request_errors;
 
             bool HasTrack(const TrackName& name) const
             {
@@ -813,6 +902,45 @@ namespace {
                     const TrackId track{ scope_id, track_hash };
                     received[track] = *data;
                     history[track].push_back(*data);
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerTrackStatus(const PeerRequest& request, const TrackName& name) override
+            {
+                Reply reply{ Reply::kIgnore };
+                TrackStatusOk ok;
+                RequestError error;
+                {
+                    std::lock_guard lock(mu);
+                    status_requests.push_back(name);
+                    last_status_request = request;
+                    reply = status_reply;
+                    ok = status_ok;
+                    error = status_error;
+                }
+                if (peers != nullptr && reply == Reply::kAnswer) {
+                    peers->AnswerTrackStatus(request, ok);
+                } else if (peers != nullptr && reply == Reply::kReject) {
+                    peers->RejectRequest(request, error);
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerTrackStatusOk(std::uint64_t request_id, const TrackStatusOk& ok) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    status_answers[request_id] = ok;
+                }
+                cv.notify_all();
+            }
+
+            void OnPeerRequestError(std::uint64_t request_id, const RequestError& error) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    request_errors[request_id] = error;
                 }
                 cv.notify_all();
             }
@@ -1809,4 +1937,211 @@ TEST_CASE("Data from a session the engine no longer holds is dropped")
     const auto data = std::make_shared<const std::vector<uint8_t>>(Bytes("orphan"));
     const DataHeader header(1, 0xabc, DataType::kNewStream);
     CHECK_NOTHROW(engine.ForwardPeerData(12345, true, 3, header, data, 0, SendFlags{ true, false }));
+}
+
+TEST_CASE("A track status request crosses a via to the publisher and back")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.AnswerTrackStatusWith(TrackStatusOk{ GroupOrder::kDescending, Location{ 7, 3 } });
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    const auto ok = left.WaitTrackStatusOk(*request_id, kWait);
+    REQUIRE_MESSAGE(ok.has_value(), "left did not receive the track status");
+    CHECK(ok->group_order == GroupOrder::kDescending);
+    REQUIRE(ok->largest.has_value());
+    CHECK_EQ(ok->largest->group, 7);
+    CHECK_EQ(ok->largest->object, 3);
+
+    CHECK_EQ(right.TrackStatusRequests(track), 1);
+    CHECK_EQ(via.TrackStatusRequests(track), 0);
+}
+
+TEST_CASE("A track status request goes to the track's own announce before a covering namespace")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    // The namespace publisher is the nearer node, so only the exact-match rule sends the second request on.
+    const auto name_space = MakeTrack("live", "");
+    const auto track = MakeTrack("live", "camera");
+    via.PublishNamespace(name_space);
+    REQUIRE_MESSAGE(left.WaitNamespace(name_space, kWait), "left did not learn the namespace");
+
+    const auto first = left.node().RequestTrackStatus(track);
+    REQUIRE(first.has_value());
+    REQUIRE_MESSAGE(left.WaitTrackStatusOk(*first, kWait).has_value(), "the namespace publisher did not answer");
+    CHECK_EQ(via.TrackStatusRequests(track), 1);
+
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track announce");
+
+    const auto second = left.node().RequestTrackStatus(track);
+    REQUIRE(second.has_value());
+    REQUIRE_MESSAGE(left.WaitTrackStatusOk(*second, kWait).has_value(), "the track publisher did not answer");
+    CHECK_EQ(right.TrackStatusRequests(track), 1);
+    CHECK_EQ(via.TrackStatusRequests(track), 1);
+}
+
+TEST_CASE("A track status request goes to the longest covering namespace")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto shorter = MakeNestedTrack({ "live" }, "");
+    const auto longer = MakeNestedTrack({ "live", "east" }, "");
+    const auto track = MakeNestedTrack({ "live", "east" }, "camera");
+    via.PublishNamespace(shorter);
+    right.PublishNamespace(longer);
+    REQUIRE_MESSAGE(left.WaitNamespace(shorter, kWait), "left did not learn the shorter namespace");
+    REQUIRE_MESSAGE(left.WaitNamespace(longer, kWait), "left did not learn the longer namespace");
+
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    REQUIRE_MESSAGE(left.WaitTrackStatusOk(*request_id, kWait).has_value(), "the longer namespace did not answer");
+    CHECK_EQ(right.TrackStatusRequests(track), 1);
+    CHECK_EQ(via.TrackStatusRequests(track), 0);
+}
+
+TEST_CASE("A rejected track status request carries the publisher's code and reason")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.RejectTrackStatusWith(RequestError{ 0x10, "track ended" });
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "left did not receive the rejection");
+    CHECK_EQ(error->code, 0x10);
+    CHECK_EQ(error->reason, "track ended");
+}
+
+TEST_CASE("A track status request times out when the publisher does not answer")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity, 0, 500);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.IgnoreTrackStatus();
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    REQUIRE_MESSAGE(right.WaitTrackStatusRequest(track, kWait), "right did not receive the request");
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "the request did not time out");
+    CHECK_EQ(error->code, kRequestTimeout);
+}
+
+TEST_CASE("A track status request fails when the publisher leaves")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity, 0, 60000);
+    auto right = std::make_unique<Relay>("edge-right",
+                                         NodeType::kEdge,
+                                         std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } },
+                                         identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right->IgnoreTrackStatus();
+    right->Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    REQUIRE_MESSAGE(right->WaitTrackStatusRequest(track, kWait), "right did not receive the request");
+    right.reset();
+
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "the request did not fail after the publisher left");
+    CHECK_EQ(error->code, kRequestInternalError);
+}
+
+TEST_CASE("A track status request stays in its scope and skips this node")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto scoped = MakeTrack("edge-right", "live", 1);
+    right.Publish(scoped, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(scoped, kWait), "left did not learn the scoped track");
+
+    CHECK_FALSE(left.node().RequestTrackStatus(MakeTrack("edge-right", "live")).has_value());
+    CHECK_FALSE(left.node().RequestTrackStatus(MakeTrack("edge-right", "other", 1)).has_value());
+    CHECK_FALSE(right.node().RequestTrackStatus(scoped).has_value());
+
+    const auto request_id = left.node().RequestTrackStatus(scoped);
+    REQUIRE(request_id.has_value());
+    REQUIRE_MESSAGE(left.WaitTrackStatusOk(*request_id, kWait).has_value(), "the scoped publisher did not answer");
+    CHECK_EQ(right.TrackStatusRequests(scoped), 1);
+}
+
+TEST_CASE("A track status request reaches the publisher of the empty namespace")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto everything = MakeNestedTrack({}, "");
+    right.PublishNamespace(everything);
+    REQUIRE_MESSAGE(left.WaitNamespace(everything, kWait), "left did not learn the empty namespace");
+
+    const auto track = MakeTrack("live", "camera");
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    REQUIRE_MESSAGE(left.WaitTrackStatusOk(*request_id, kWait).has_value(), "the empty namespace did not answer");
+    CHECK_EQ(right.TrackStatusRequests(track), 1);
+}
+
+TEST_CASE("A track status answer after the deadline reports a timeout")
+{
+    // The check thread sweeps once a second, so the late answer arrives before the sweep.
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity, 0, 200);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", left.port() } }, identity);
+
+    const auto track = MakeTrack("edge-right", "live");
+    right.IgnoreTrackStatus();
+    right.Publish(track, Bytes("unused"));
+    REQUIRE_MESSAGE(left.WaitTrack(track, kWait), "left did not learn the track");
+
+    const auto request_id = left.node().RequestTrackStatus(track);
+    REQUIRE(request_id.has_value());
+    REQUIRE_MESSAGE(right.WaitTrackStatusRequest(track, kWait), "right did not receive the request");
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    right.node().AnswerTrackStatus(right.LastTrackStatusRequest(), TrackStatusOk{});
+
+    const auto error = left.WaitRequestError(*request_id, kWait);
+    REQUIRE_MESSAGE(error.has_value(), "the late answer was not reported as a timeout");
+    CHECK_EQ(error->code, kRequestTimeout);
+    CHECK_FALSE(left.WaitTrackStatusOk(*request_id, std::chrono::milliseconds(0)).has_value());
 }

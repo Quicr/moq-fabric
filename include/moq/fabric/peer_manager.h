@@ -122,6 +122,21 @@ namespace moq::fabric {
                          uint64_t subgroup_id,
                          bool reset = false);
 
+        /**
+         * @brief Ask the node that announced a track for its state
+         *
+         * @details The answer arrives as Delegate::OnPeerTrackStatusOk or Delegate::OnPeerRequestError
+         *      with the returned id, possibly before this returns. Empty when the fabric does not know a
+         *      reachable node that announced the track or a namespace covering it.
+         */
+        std::optional<std::uint64_t> RequestTrackStatus(const TrackName& name);
+
+        /// Answer Delegate::OnPeerTrackStatus.
+        void AnswerTrackStatus(const PeerRequest& request, const TrackStatusOk& ok);
+
+        /// Fail a request from a peer.
+        void RejectRequest(const PeerRequest& request, const RequestError& error);
+
       private:
         struct Impl;
         std::unique_ptr<Impl> impl_;
