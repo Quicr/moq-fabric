@@ -230,6 +230,10 @@ namespace moq::fabric {
 
         std::shared_ptr<QuicEndpoint> server_endpoint_;
         std::thread check_thr_;
+        /// What the sequence file holds.
+        std::vector<SavedSubscribeSequence> saved_sequences_;
+        /// Serializes sequence saves. Held across the file write, so it is not the forwarding lock.
+        std::mutex save_mutex_;
     };
 
 } // namespace moq::fabric

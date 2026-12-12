@@ -1988,6 +1988,7 @@ namespace moq::fabric {
             for (const auto& row : rows) {
                 info_base_->SeedSequence(row.track, node_info_.id, row.seq, row.epoch);
             }
+            saved_sequences_ = rows;
         } catch (const std::exception&) {
             // A missing or unreadable sequence file starts the counter at zero.
         }
@@ -1999,14 +2000,16 @@ namespace moq::fabric {
             return;
         }
 
+        // Callers run on application threads and the check thread.
+        std::lock_guard lock(save_mutex_);
         try {
-            const auto path = SubscribeSequencePath(config_);
-            const auto rows = info_base_->SequencesFor(node_info_.id);
-            std::error_code ec;
-            if (rows.empty() && !std::filesystem::exists(path, ec)) {
+            auto rows = info_base_->SequencesFor(node_info_.id);
+            if (rows == saved_sequences_) {
                 return;
             }
-            SaveSubscribeSequenceFile(path, rows);
+            if (SaveSubscribeSequenceFile(SubscribeSequencePath(config_), rows)) {
+                saved_sequences_ = std::move(rows);
+            }
         } catch (const std::exception&) {
             // The in-memory sequence still works for this process.
         }
