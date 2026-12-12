@@ -563,6 +563,16 @@ namespace {
 
         void Unsubscribe(TrackId track) { node_->Unsubscribe(track.scope, track.hash); }
 
+        void Unsubscribe(std::uint64_t track_hash) { node_->Unsubscribe(track_hash); }
+
+        bool HasSubscribers(std::uint64_t track_hash) const { return node_->HasSubscribers(track_hash); }
+
+        /// Runs inside OnPeerSubscribe and OnPeerUnsubscribe. Set it before the peers connect.
+        void OnSubscribeChange(std::function<void(bool subscribed)> hook)
+        {
+            app_.on_subscribe_change = std::move(hook);
+        }
+
         std::uint64_t SubscribeTracks(const std::string& contact)
         {
             std::uint64_t count = 0;
@@ -701,6 +711,7 @@ namespace {
             std::condition_variable cv;
             int peers_up{ 0 };
             int peers_down{ 0 };
+            std::function<void(bool)> on_subscribe_change;
             std::map<TrackId, std::vector<uint8_t>> published;
             std::map<TrackId, std::vector<uint8_t>> received;
             std::map<TrackId, std::vector<std::vector<uint8_t>>> history;
@@ -770,8 +781,18 @@ namespace {
                 cv.notify_all();
             }
 
+            void OnPeerUnsubscribe(ScopeId, std::uint64_t, bool) override
+            {
+                if (on_subscribe_change) {
+                    on_subscribe_change(false);
+                }
+            }
+
             void OnPeerSubscribe(const TrackName& name, std::uint64_t track_hash, const SubscribeParams&) override
             {
+                if (on_subscribe_change) {
+                    on_subscribe_change(true);
+                }
                 const TrackId track{ name.scope_id, track_hash };
                 std::vector<uint8_t> payload;
                 bool send = false;
@@ -1116,6 +1137,99 @@ TEST_CASE("Dropping the via relay does not crash the edges")
 
     REQUIRE_MESSAGE(left.WaitPeersDown(left_down + 1, kWait), "left did not observe the via disconnect");
     REQUIRE_MESSAGE(right.WaitPeersDown(right_down + 1, kWait), "right did not observe the via disconnect");
+}
+
+TEST_CASE("Another thread can call the peer manager during a subscribe callback")
+{
+    // An application often takes one lock in its callbacks and around its calls to the peer manager.
+    // Such a call must return while a callback runs, or the two threads wait for each other.
+    const TestIdentity identity;
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    std::promise<bool> subscribed;
+    std::promise<bool> unsubscribed;
+    std::vector<std::future<bool>> calls;
+    std::atomic<int> step{ 0 };
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    publisher.OnSubscribeChange([&](bool subscribe) {
+        if (step != (subscribe ? 0 : 1)) {
+            return;
+        }
+        ++step;
+        calls.push_back(std::async(std::launch::async, [&] { return publisher.HasSubscribers(hash); }));
+        const bool returned = calls.back().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        (subscribe ? subscribed : unsubscribed).set_value(returned);
+    });
+
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    publisher.Publish(track, Bytes("start"));
+    REQUIRE(subscriber.WaitTrack(track, kWait));
+
+    auto during_subscribe = subscribed.get_future();
+    subscriber.Subscribe(track);
+    REQUIRE(during_subscribe.wait_for(kWait) == std::future_status::ready);
+    CHECK_MESSAGE(during_subscribe.get(), "the call waited for OnPeerSubscribe to return");
+
+    auto during_unsubscribe = unsubscribed.get_future();
+    subscriber.Unsubscribe(hash);
+    REQUIRE(during_unsubscribe.wait_for(kWait) == std::future_status::ready);
+    CHECK_MESSAGE(during_unsubscribe.get(), "the call waited for OnPeerUnsubscribe to return");
+}
+
+TEST_CASE("Subscribe callbacks keep the order of the changes")
+{
+    // The publisher has accepted one subscriber and dialed the other, so two threads report to it.
+    const TestIdentity identity;
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    std::mutex mutex;
+    std::string order;
+    std::promise<void> held;
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+
+    Relay dialed("edge-dialed", NodeType::kEdge, {}, identity);
+    Relay publisher("edge-pub", NodeType::kEdge, { { "127.0.0.1", dialed.port() } }, identity);
+    publisher.OnSubscribeChange([&](bool subscribe) {
+        std::unique_lock lock(mutex);
+        order += subscribe ? "+" : "-";
+        if (order.size() == 1) {
+            lock.unlock();
+            held.set_value();
+            released.wait_for(kWait);
+            lock.lock();
+            order += "|";
+        }
+    });
+    Relay accepted("edge-accepted", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    publisher.Publish(track, Bytes("start"));
+    REQUIRE(dialed.WaitTrack(track, kWait));
+    REQUIRE(accepted.WaitTrack(track, kWait));
+
+    const auto wait = [](const std::function<bool()>& ready) {
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return ready();
+    };
+
+    // The publisher answers each change with an SNS, so the dialed relay shows when it has handled it.
+    accepted.Subscribe(track);
+    REQUIRE(held.get_future().wait_for(kWait) == std::future_status::ready);
+    dialed.Subscribe(track);
+    CHECK(wait([&] { return dialed.Publishes("edge-pub") == 1; }));
+    dialed.Unsubscribe(hash);
+    CHECK(wait([&] { return dialed.Publishes("edge-pub") == 0; }));
+    release.set_value();
+
+    CHECK(wait([&] {
+        std::lock_guard lock(mutex);
+        return order == "+|+-";
+    }));
 }
 
 TEST_CASE("Three relays with a stub exchange publish, subscribe, and data")
