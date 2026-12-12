@@ -1810,3 +1810,187 @@ TEST_CASE("Data from a session the engine no longer holds is dropped")
     const DataHeader header(1, 0xabc, DataType::kNewStream);
     CHECK_NOTHROW(engine.ForwardPeerData(12345, true, 3, header, data, 0, SendFlags{ true, false }));
 }
+
+namespace {
+
+    /// An engine that the test calls directly. It dials every port in `ports`. The tests do not
+    /// dial it, so RestartPeer and SetPeerMetric match only the one dialed session.
+    class EngineNode
+    {
+      public:
+        EngineNode(const std::string& node_id,
+                   NodeType type,
+                   const std::vector<std::uint16_t>& ports,
+                   const TestIdentity& identity)
+        {
+            static std::atomic<int> logger_seq{ 0 };
+
+            Config config;
+            config.node_id = node_id;
+            config.node_type = type;
+            config.listen_port = EphemeralPort();
+            for (const auto port : ports) {
+                config.peers.emplace_back("127.0.0.1", port);
+            }
+            config.tls_cert_filename = identity.cert();
+            config.tls_key_filename = identity.key();
+            config.check_interval_ms = 2000;
+            logger_ = spdlog::stdout_color_mt("itest-engine-" + node_id + "-" + std::to_string(logger_seq.fetch_add(1)));
+            logger_->set_level(spdlog::level::warn);
+            config.logger = logger_;
+            engine_ = std::make_unique<Engine>(config);
+        }
+
+        ~EngineNode()
+        {
+            engine_.reset();
+            spdlog::drop(logger_->name());
+        }
+
+        EngineNode(const EngineNode&) = delete;
+        EngineNode& operator=(const EngineNode&) = delete;
+
+        Engine& engine() { return *engine_; }
+
+        /// Session id of the connected peer named `contact`, or 0 when it does not connect in time.
+        std::uint64_t WaitSession(const std::string& contact)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + kWait;
+            while (std::chrono::steady_clock::now() < deadline) {
+                for (const auto& peer : engine_->Peers()) {
+                    if (peer.identified && peer.contact == contact && peer.status == PeerLinkStatus::kConnected) {
+                        return peer.session_id;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return 0;
+        }
+
+      private:
+        std::shared_ptr<spdlog::logger> logger_;
+        std::unique_ptr<Engine> engine_;
+    };
+
+    /// Threads in this process, or -1 where /proc is not available.
+    int ProcessThreads()
+    {
+        std::error_code ec;
+        const std::filesystem::directory_iterator tasks("/proc/self/task", ec);
+        if (ec) {
+            return -1;
+        }
+        int count = 0;
+        for (const auto& entry : tasks) {
+            (void)entry;
+            ++count;
+        }
+        return count;
+    }
+
+} // namespace
+
+TEST_CASE("Data stashed for an ingress peer is kept while that peer's subscribe node sets change")
+{
+    // edge-pub <--dial-- hub --dial--> edge-sub. Edge-sub subscribes to and leaves 50 tracks at
+    // a time, so edge-pub sends hub bursts of SNS messages and hub runs SnsReceived, which calls
+    // TakePending on edge-pub's session thread. Another thread forwards data from edge-pub with
+    // subscribe node sets that hub does not know, which stashes it on that same session. Each set
+    // is new, so each stash inserts a map node.
+    const TestIdentity identity;
+
+    Relay pub("edge-pub", NodeType::kEdge, {}, identity);
+    Relay sub("edge-sub", NodeType::kEdge, {}, identity);
+    EngineNode hub("via-hub", NodeType::kVia, { pub.port(), sub.port() }, identity);
+
+    const auto pub_session = hub.WaitSession("edge-pub");
+    REQUIRE(pub_session != 0);
+    REQUIRE(hub.WaitSession("edge-sub") != 0);
+
+    constexpr int kTracks = 50;
+    std::vector<TrackName> tracks;
+    for (int i = 0; i < kTracks; ++i) {
+        tracks.push_back(MakeTrack("edge-pub", "live-" + std::to_string(i)));
+        pub.Publish(tracks.back(), Bytes("start"));
+    }
+    for (const auto& track : tracks) {
+        REQUIRE(sub.WaitTrack(track, kWait));
+    }
+
+    const auto hash = PeerManager::HashTrack(tracks.front());
+    const auto data = std::make_shared<const std::vector<uint8_t>>(Bytes("unrouted"));
+    {
+        Repeat stasher(
+          [&](int i) {
+              const DataHeader header(0x10000 + i, hash, DataType::kDatagram);
+              hub.engine().ForwardPeerData(pub_session, false, 0, header, data, 0, SendFlags{ false, false });
+          },
+          std::chrono::milliseconds(1));
+        Repeat toggler(
+          [&](int i) {
+              for (const auto& track : tracks) {
+                  if (i % 2 == 0) {
+                      sub.Subscribe(track);
+                  } else {
+                      sub.Unsubscribe(PeerManager::HashTrack(track));
+                  }
+              }
+          },
+          std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    for (const auto& track : tracks) {
+        sub.Subscribe(track);
+    }
+    CHECK(SendUntilReceived(pub, sub, hash, 1000, "after-toggles"));
+}
+
+TEST_CASE("Restarting one peer while the best path to a subscriber moves keeps the subscribe node sets")
+{
+    // edge-pub <--dial-- hub --dial--> edge-sub, and hub --dial--> via-alt --dial--> edge-sub.
+    // Toggling hub's metric to edge-sub moves the best path between the direct session and
+    // via-alt, so MovePeerEgress moves each of edge-pub's subscribe node sets between them.
+    // Restarting a peer that does not answer runs RetireSession, which walks every other
+    // session's peer subscribe node sets. That peer has not connected, so RetireSession does
+    // not send to those sessions first.
+    const TestIdentity identity;
+
+    Relay pub("edge-pub", NodeType::kEdge, {}, identity);
+    Relay sub("edge-sub", NodeType::kEdge, {}, identity);
+    Relay alt("via-alt", NodeType::kVia, { { "127.0.0.1", sub.port() } }, identity);
+    const auto absent_port = EphemeralPort();
+    EngineNode hub("via-hub", NodeType::kVia, { pub.port(), sub.port(), alt.port(), absent_port }, identity);
+
+    REQUIRE(hub.WaitSession("edge-pub") != 0);
+    REQUIRE(hub.WaitSession("edge-sub") != 0);
+    REQUIRE(hub.WaitSession("via-alt") != 0);
+
+    // Each track has its own subscribe node set, so more tracks make each move and each walk longer.
+    constexpr int kTracks = 50;
+    std::vector<TrackName> tracks;
+    for (int i = 0; i < kTracks; ++i) {
+        tracks.push_back(MakeTrack("edge-pub", "live-" + std::to_string(i)));
+        pub.Publish(tracks.back(), Bytes("start"));
+    }
+    for (const auto& track : tracks) {
+        REQUIRE(sub.WaitTrack(track, kWait));
+        sub.Subscribe(track);
+    }
+    for (const auto& track : tracks) {
+        REQUIRE(sub.WaitPayload(PeerManager::HashTrack(track), kWait));
+    }
+    const auto hash = PeerManager::HashTrack(tracks.front());
+
+    {
+        Repeat mover(
+          [&](int i) { (void)hub.engine().SetPeerMetric("127.0.0.1", sub.port(), i % 2 == 0 ? 1000 : 1); },
+          std::chrono::milliseconds(2));
+        Repeat restarter([&](int) { (void)hub.engine().RestartPeer("127.0.0.1", absent_port); },
+                         std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    (void)hub.engine().SetPeerMetric("127.0.0.1", sub.port(), 1);
+    CHECK(SendUntilReceived(pub, sub, hash, 1000, "after-moves"));
+}
