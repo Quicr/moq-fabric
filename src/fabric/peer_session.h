@@ -15,6 +15,7 @@
 #include "messages/subscribe_info.h"
 #include "messages/subscribe_node_set.h"
 #include "quic_transport.h"
+#include "synchronized.h"
 #include <moq/fabric/types.h>
 
 namespace moq::fabric {
@@ -188,7 +189,13 @@ namespace moq::fabric {
         void SendConnectOk() const;
         /// Close the connection on a later turn of its loop.
         void Reject();
-        SubscribeNodeSetId NextSnsId();
+        struct SnsTables
+        {
+            std::map<TrackKey, SubscribeNodeSet> sub;
+            std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, SubscribeNodeSet> peer;
+            SubscribeNodeSetId last_id{ 0 };
+        };
+        static SubscribeNodeSetId NextSnsId(SnsTables& tables);
         void SendControl(std::vector<uint8_t> msg) const;
         void ProcessControlMessage();
         bool ProcessReceivedData(std::uint64_t stream_id, std::shared_ptr<const std::vector<uint8_t>> data);
@@ -207,7 +214,8 @@ namespace moq::fabric {
 
             /// Unix time in microseconds when this attempt became connected. Zero when it is not.
             uint64_t connect_time_us{ 0 };
-        } metrics_;
+        };
+        Synchronized<Metrics> metrics_;
 
       private:
         Engine& manager_;
@@ -219,9 +227,8 @@ namespace moq::fabric {
         /// Fabric-session metric. Zero leaves the node metric unchanged.
         std::atomic<std::uint64_t> session_metric_{ 0 };
 
-        std::map<TrackKey, SubscribeNodeSet> sub_sns_;
-        std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, SubscribeNodeSet> peer_sns_;
-        SubscribeNodeSetId last_sns_id_{ 0 };
+        /// Changes are sent to the peer while the lock is held, so the peer sees them in table order.
+        Synchronized<SnsTables> sns_;
 
         std::shared_ptr<QuicStream> control_stream_;
         std::atomic<bool> control_stream_open_{ false };
@@ -230,7 +237,7 @@ namespace moq::fabric {
         std::vector<uint8_t> controL_msg_buffer_;
         std::map<std::uint64_t, DataHeader> rx_stream_headers_;
         std::map<std::uint64_t, std::vector<uint8_t>> rx_pending_;
-        std::map<SubscribeNodeSetId, std::vector<PendingData>> pending_data_;
+        Synchronized<std::map<SubscribeNodeSetId, std::vector<PendingData>>> pending_data_;
 
         /// Guards connection_ and control_stream_. Teardown and application threads change them while the
         /// packet thread reads them. Held only to copy or assign.
