@@ -918,6 +918,12 @@ namespace {
             return handlers;
         }
 
+        bool WaitAnswered(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(mu_);
+            return cv_.wait_for(lock, timeout, [&] { return answered_; });
+        }
+
         bool WaitClosed(std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(mu_);
@@ -947,6 +953,7 @@ namespace {
             auto handlers = control.Handlers({});
             handlers.on_ready = [this, connect = std::move(connect)] {
                 const auto stream = connection_->OpenBidirectional(0);
+                control_stream_.store(stream->id);
                 connection_->Send(stream->id, connect, false);
             };
             connection_ =
@@ -961,10 +968,24 @@ namespace {
             connection_->StopEndpoint();
         }
 
+        /// Valid once the relay has identified this dialer.
+        void SendControl(std::span<const uint8_t> bytes) { connection_->Send(control_stream_.load(), bytes, false); }
+
+        void SendDatagram(std::span<const uint8_t> bytes) { connection_->SendDatagram(bytes); }
+
+        /// Opens a unidirectional stream and sends `bytes` on it.
+        void SendStream(std::span<const uint8_t> bytes)
+        {
+            const auto stream = connection_->OpenUnidirectional(0);
+            REQUIRE(stream != nullptr);
+            connection_->Send(stream->id, bytes, false);
+        }
+
         RawControl control;
 
       private:
         std::shared_ptr<QuicConnection> connection_;
+        std::atomic<uint64_t> control_stream_{ 0 };
     };
 
     class RawListener
@@ -1809,4 +1830,70 @@ TEST_CASE("Data from a session the engine no longer holds is dropped")
     const auto data = std::make_shared<const std::vector<uint8_t>>(Bytes("orphan"));
     const DataHeader header(1, 0xabc, DataType::kNewStream);
     CHECK_NOTHROW(engine.ForwardPeerData(12345, true, 3, header, data, 0, SendFlags{ true, false }));
+}
+
+TEST_CASE("A relay survives a control message whose length wraps the size check")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-wrap"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-wrap", kWait));
+
+    // Version 1, type 11 (SNS withdrawn), length 0xFFFFFFFF. 7 + length wraps to 6 in 32 bits.
+    const std::vector<uint8_t> wrapping{ 0x01, 0x00, 0x0B, 0xFF, 0xFF, 0xFF, 0xFF };
+    attacker.SendControl(wrapping);
+
+    // Peers() waits on the relay's packet thread. The raw dialer's answer does not.
+    RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
+    CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad input");
+}
+
+TEST_CASE("A relay survives a datagram shorter than its header length")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-dgram"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-dgram", kWait));
+
+    // The header length byte claims 255 bytes.
+    const std::vector<uint8_t> datagram{ 0xFF };
+    attacker.SendDatagram(datagram);
+
+    // Peers() waits on the relay's packet thread. The raw dialer's answer does not.
+    RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
+    CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad input");
+}
+
+TEST_CASE("A relay drops a peer whose stream does not start with a new stream header")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-stream"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-stream", kWait));
+    const auto down = listener.PeersDown();
+
+    // Header length 2, type existing stream. The relay rewrites an sns_id at offset 2 of a new stream.
+    const std::vector<uint8_t> header{ 0x02, 0x01 };
+    attacker.SendStream(header);
+
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept the peer after a bad stream header");
+}
+
+TEST_CASE("A relay drops a peer that announces an oversized control message")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-large"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-large", kWait));
+    const auto down = listener.PeersDown();
+
+    // Version 1, type 11 (SNS withdrawn), length 0x7FFFFFF0. The length does not wrap the size check.
+    const std::vector<uint8_t> header{ 0x01, 0x00, 0x0B, 0x7F, 0xFF, 0xFF, 0xF0 };
+    attacker.SendControl(header);
+
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept a peer that announced 2 GiB of control data");
 }

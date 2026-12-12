@@ -639,9 +639,17 @@ namespace moq::fabric {
 
             auto version = bytes.front();
             auto type = ValueOf<uint16_t>({ bytes.begin() + 1, bytes.begin() + 3 });
-            auto data_len = ValueOf<uint32_t>({ bytes.begin() + 3, bytes.begin() + 7 });
+            const std::size_t data_len = ValueOf<uint32_t>({ bytes.begin() + 3, bytes.begin() + 7 });
+            if (data_len > kMaxControlMessageSize) {
+                SPDLOG_LOGGER_WARN(config_.logger,
+                                   "Dropping peer: control message of {} bytes exceeds the limit of {}",
+                                   data_len,
+                                   kMaxControlMessageSize);
+                Reject();
+                return;
+            }
 
-            if (controL_msg_buffer_.size() >= kCommonHeadersSize + data_len) {
+            if (controL_msg_buffer_.size() - kCommonHeadersSize >= data_len) {
                 auto msg_bytes = std::span{ cursor_it, cursor_it + data_len };
 
                 // Control Message
@@ -770,8 +778,9 @@ namespace moq::fabric {
             }
         }
     } catch (const std::exception& e) {
-        SPDLOG_LOGGER_ERROR(config_.logger, "Unable to parse control message: {}", e.what());
-        controL_msg_buffer_.clear();
+        // The next message boundary is unknown, so the rest of the stream cannot be parsed.
+        SPDLOG_LOGGER_WARN(config_.logger, "Dropping peer: unable to parse control message: {}", e.what());
+        Reject();
     }
 
     bool PeerSession::ProcessReceivedData(std::uint64_t stream_id, std::shared_ptr<const std::vector<uint8_t>> data)
@@ -796,8 +805,26 @@ namespace moq::fabric {
 
             const auto hdr_len = data->front();
 
+            DataHeader parsed;
+            try {
+                parsed.Deserialize(*data);
+            } catch (const std::exception& e) {
+                SPDLOG_LOGGER_WARN(LOGGER, "Dropping peer: stream {} has a malformed header: {}", stream_id, e.what());
+                Reject();
+                return false;
+            }
+            // The forwarding path rewrites the sns_id in place, which only a new stream header carries.
+            if (parsed.type != DataType::kNewStream) {
+                SPDLOG_LOGGER_WARN(LOGGER,
+                                   "Dropping peer: stream {} starts with header type {}",
+                                   stream_id,
+                                   static_cast<int>(parsed.type));
+                Reject();
+                return false;
+            }
+
             auto& data_header = rx_stream_headers_[stream_id];
-            data_header.Deserialize(*data);
+            data_header = parsed;
 
             // Pipeline forward to other peers.
             manager_.ForwardPeerData(GetSessionId(), true, stream_id, data_header, data, hdr_len, eflags);
@@ -939,7 +966,17 @@ namespace moq::fabric {
         }
 
         auto data = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
-        DataHeader data_header(*data);
+        DataHeader data_header;
+        try {
+            data_header.Deserialize(*data);
+        } catch (const std::exception& e) {
+            SPDLOG_LOGGER_WARN(LOGGER, "Dropping malformed datagram: {}", e.what());
+            return;
+        }
+        if (data_header.type != DataType::kDatagram) {
+            SPDLOG_LOGGER_WARN(LOGGER, "Dropping datagram with header type {}", static_cast<int>(data_header.type));
+            return;
+        }
         manager_.ForwardPeerData(GetSessionId(), false, 0, data_header, data, data_header.header_len, eflags);
 
         SPDLOG_LOGGER_TRACE(LOGGER,

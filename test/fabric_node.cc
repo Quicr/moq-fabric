@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "exact_bytes.h"
 #include "fabric/messages/node_info.h"
 
 #include <iostream>
@@ -60,4 +61,57 @@ TEST_CASE("Serialize Node Info")
         CHECK_EQ(ni.path.at(i).srtt_us, decoded_ni.path.at(i).srtt_us);
         CHECK_EQ(ni.path.at(i).metric, decoded_ni.path.at(i).metric);
     }
+}
+
+namespace {
+    std::vector<uint8_t> ValidNodeInfo()
+    {
+        using namespace moq::fabric;
+
+        NodeInfo ni;
+        ni.type = NodeType::kEdge;
+        ni.id = NodeId().Value("12:34");
+        ni.contact = "abc";
+        ni.metric = 250;
+        ni.path.push_back({ NodeId().Value("1:1"), 54321, 100 });
+        return ni.Serialize();
+    }
+
+    bool NodeInfoRejects(std::span<const uint8_t> bytes)
+    {
+        const ExactBytes wire(bytes);
+        try {
+            moq::fabric::NodeInfo decoded(wire.span());
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    }
+}
+
+TEST_CASE("Node info cut short anywhere before the metric is rejected")
+{
+    const auto valid = ValidNodeInfo();
+    // id, type, contact length, "abc", longitude, latitude, metric
+    constexpr std::size_t kNoPathSize = 8 + 1 + 1 + 3 + 8 + 8 + 8;
+
+    for (std::size_t length = 0; length < kNoPathSize; ++length) {
+        CAPTURE(length);
+        CHECK(NodeInfoRejects({ valid.data(), length }));
+    }
+}
+
+TEST_CASE("Node info with a contact length past the end is rejected")
+{
+    auto bytes = ValidNodeInfo();
+    // One-byte uintvar after id and type. 0x7F claims 127 contact bytes.
+    bytes[9] = 0x7F;
+    CHECK(NodeInfoRejects(bytes));
+}
+
+TEST_CASE("Node info that ends in a partial path item is rejected")
+{
+    auto bytes = ValidNodeInfo();
+    bytes.push_back(0);
+    CHECK(NodeInfoRejects(bytes));
 }

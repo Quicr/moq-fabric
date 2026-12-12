@@ -28,6 +28,8 @@ namespace moq::fabric {
     {
       public:
         static constexpr std::size_t kControlMessageBufferSize = 4096;
+        /// A peer that sends a larger control message is dropped.
+        static constexpr std::size_t kMaxControlMessageSize = 128 * 1024;
 
         enum class StatusValue : uint8_t
         {
