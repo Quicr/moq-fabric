@@ -4,7 +4,9 @@
 
 #include "fabric/common.h"
 #include "fabric/name.h"
+#include "fabric/uintvar.h"
 
+#include <algorithm>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -33,12 +35,46 @@ namespace moq::fabric::wire {
         data.insert(data.end(), bytes.rbegin(), bytes.rend());
     }
 
+    /// Reads one varint. Throws std::out_of_range when the message is too short.
+    inline uint64_t ReadVarint(Cursor& it, const Cursor end)
+    {
+        if (it == end || static_cast<std::size_t>(end - it) < UintVar::Size(*it)) {
+            throw std::out_of_range("Control message truncated");
+        }
+
+        const UintVar value({ it, end });
+        it += static_cast<std::ptrdiff_t>(value.Size());
+        return value.Get();
+    }
+
+    inline void AppendVarint(std::vector<uint8_t>& data, uint64_t value)
+    {
+        const UintVar encoded(value);
+        data.insert(data.end(), encoded.begin(), encoded.end());
+    }
+
     inline void WriteHeader(std::vector<uint8_t>& data, MsgType type, uint32_t size)
     {
         data.reserve(kCommonHeadersSize + size);
         data.push_back(kProtocolVersion);
         Append(data, static_cast<uint16_t>(type));
         Append(data, size);
+    }
+
+    /// A common header whose length FinishMessage fills in once the body is written.
+    inline std::vector<uint8_t> StartMessage(MsgType type)
+    {
+        std::vector<uint8_t> data;
+        WriteHeader(data, type, 0);
+        return data;
+    }
+
+    inline std::vector<uint8_t> FinishMessage(std::vector<uint8_t> data)
+    {
+        const auto length = static_cast<uint32_t>(data.size() - kCommonHeadersSize);
+        const auto bytes = BytesOf(length);
+        std::copy(bytes.rbegin(), bytes.rend(), data.begin() + 3);
+        return data;
     }
 
     /// Bytes of NAME: the tuple count, each tuple with its length, then the name with its length.

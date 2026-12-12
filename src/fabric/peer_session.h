@@ -122,6 +122,7 @@ namespace moq::fabric {
 
         void FinishStream(const std::shared_ptr<QuicStream>& stream);
         void SendNodeInfo(const NodeInfo& node_info, bool withdraw = false) const;
+        bool SendRouted(std::vector<uint8_t> msg) const;
         /**
          * @param advance_seq  Origin refreshes must leave the stored sequence unchanged. A new sequence
          *      is a subscribe update. Syncing an existing subscribe to a new peer is not one.
@@ -189,7 +190,8 @@ namespace moq::fabric {
         /// Close the connection on a later turn of its loop.
         void Reject();
         SubscribeNodeSetId NextSnsId();
-        void SendControl(std::vector<uint8_t> msg) const;
+        /// False when the session has no open control stream.
+        bool SendControl(std::vector<uint8_t> msg) const;
         void ProcessControlMessage();
         bool ProcessReceivedData(std::uint64_t stream_id, std::shared_ptr<const std::vector<uint8_t>> data);
         QuicConnection::Handlers Handlers();

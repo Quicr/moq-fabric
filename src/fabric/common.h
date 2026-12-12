@@ -54,7 +54,10 @@ namespace moq::fabric {
         kAnnounceInfoAdvertised,
         kAnnounceInfoWithdrawn,
         kSubscribeNodeSetAdvertised,
-        kSubscribeNodeSetWithdrawn
+        kSubscribeNodeSetWithdrawn,
+        kTrackStatus,
+        kTrackStatusOk,
+        kRequestError,
     };
 
     constexpr uint16_t kCommonHeadersSize = 7; ///< Size of the headers in bytes
