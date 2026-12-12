@@ -1600,11 +1600,17 @@ TEST_CASE("A subscribe callback and an application thread both save subscribe se
       std::chrono::milliseconds(1));
     std::this_thread::sleep_for(std::chrono::seconds(3));
 
-    const int announces_before = announces;
-    const int subscribes_before = subscribes;
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    REQUIRE_MESSAGE(announces > announces_before, "Announce stopped returning");
-    REQUIRE_MESSAGE(subscribes > subscribes_before, "Subscribe stopped returning");
+    // A deadlock stops a thread for good. A thread that waits its turn for the lock still advances.
+    const auto advances = [](const std::atomic<int>& counter) {
+        const int before = counter;
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        while (counter == before && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return counter != before;
+    };
+    REQUIRE_MESSAGE(advances(announces), "Announce stopped returning");
+    REQUIRE_MESSAGE(advances(subscribes), "Subscribe stopped returning");
 }
 
 TEST_CASE("Destroying a relay with a dial that cannot connect returns promptly")
