@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "exact_bytes.h"
 #include "fabric/messages/connect.h"
 #include "fabric/messages/connect_response.h"
 
@@ -92,4 +93,15 @@ TEST_CASE("Serialize Connect Response Bad Serialize")
     connect_resp.error = ProtocolError::kNoError;
 
     CHECK_THROWS(connect_resp.Serialize());
+}
+
+TEST_CASE("A connect response without an error code is rejected")
+{
+    using namespace moq::fabric;
+
+    const ExactBytes empty(std::span<const uint8_t>{});
+    CHECK_THROWS(ConnectResponse(empty.span()));
+
+    const ExactBytes one_byte({ 0x00 });
+    CHECK_THROWS(ConnectResponse(one_byte.span()));
 }
