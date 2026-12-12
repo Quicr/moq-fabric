@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -452,6 +453,13 @@ namespace {
             node_->Subscribe(name, params);
         }
 
+        /// Runs inside OnPeerData, on the network thread of the session that delivered the object.
+        void OnData(std::function<void(std::uint64_t track_hash)> hook)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.on_data = std::move(hook);
+        }
+
         int PeersDown()
         {
             std::lock_guard lock(app_.mu);
@@ -703,6 +711,7 @@ namespace {
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
+            std::function<void(std::uint64_t)> on_data;
 
             bool HasTrack(const TrackName& name) const
             {
@@ -829,13 +838,18 @@ namespace {
                 if (!data) {
                     return;
                 }
+                std::function<void(std::uint64_t)> hook;
                 {
                     std::lock_guard lock(mu);
                     const TrackId track{ scope_id, track_hash };
                     received[track] = *data;
                     history[track].push_back(*data);
+                    hook = on_data;
                 }
                 cv.notify_all();
+                if (hook) {
+                    hook(track_hash);
+                }
             }
         };
 
@@ -1030,6 +1044,14 @@ namespace {
         std::vector<std::shared_ptr<QuicConnection>> connections_;
         std::shared_ptr<QuicEndpoint> endpoint_;
     };
+
+    /// Returns once `to` has handled everything `from` sent before on their control stream.
+    void SyncControl(Relay& from, Relay& to, std::string_view marker)
+    {
+        const auto track = MakeTrack("sync", marker);
+        from.Publish(track, Bytes(marker));
+        REQUIRE(to.WaitTrack(track, kWait));
+    }
 
 } // namespace
 
@@ -1860,4 +1882,71 @@ TEST_CASE("Data from a session the engine no longer holds is dropped")
     const auto data = std::make_shared<const std::vector<uint8_t>>(Bytes("orphan"));
     const DataHeader header(1, 0xabc, DataType::kNewStream);
     CHECK_NOTHROW(engine.ForwardPeerData(12345, true, 3, header, data, 0, SendFlags{ true, false }));
+}
+
+TEST_CASE("A path change while the via opens a stream keeps the group")
+{
+    // left (publisher) <-- via (subscriber) <-- right (subscriber), then right dials left directly.
+    // The via has the first object of a group, and its stream to right is not open yet, when left
+    // takes right out of the SNS. The group must still reach right through the via, and the via must
+    // drop that path when the group ends.
+    const TestIdentity identity;
+
+    bool ends_unopened = false;
+    SUBCASE("the group goes on after the stream is open") {}
+    SUBCASE("the group ends before the stream is open")
+    {
+        ends_unopened = true;
+    }
+
+    const auto track = MakeTrack("edge-left", "live");
+    const auto gate_track = MakeTrack("edge-right", "gate");
+    const auto hash = PeerManager::HashTrack(track);
+    const auto gate_hash = PeerManager::HashTrack(gate_track);
+    std::promise<void> held;
+    std::promise<void> release;
+    std::atomic<bool> once{ false };
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    Exchange(left, track, Bytes("from-left"), right, gate_track, Bytes("from-right"));
+    via.Subscribe(gate_track);
+    via.Subscribe(track);
+    REQUIRE(right.WaitSubscribeCount(gate_hash, 2, kWait));
+    REQUIRE(left.WaitSubscribeCount(hash, 2, kWait));
+    SyncControl(right, via, "gate");
+    SyncControl(left, via, "subscribed");
+    const auto via_tracks = via.SubscribeTracks("edge-right");
+
+    // The via opens streams to right on the thread that delivers right's objects. Hold that thread.
+    via.OnData([&, released = release.get_future().share()](std::uint64_t track_hash) {
+        if (track_hash == gate_hash && !once.exchange(true)) {
+            held.set_value();
+            released.wait_for(kWait);
+        }
+    });
+    right.Send(gate_hash, DataType::kDatagram, 2, Bytes("hold"));
+    REQUIRE(held.get_future().wait_for(kWait) == std::future_status::ready);
+
+    left.Send(hash, DataType::kNewStream, 2, Bytes("g2-a"));
+    REQUIRE(via.WaitBytes(hash, "g2-a", kWait));
+    const auto added = right.Add("127.0.0.1", left.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(left.WaitSubscribeTracks("edge-right", 1, kWait), "left did not move right onto the direct peer");
+    if (ends_unopened) {
+        left.EndGroup(hash, 2);
+    }
+    SyncControl(left, via, "moved");
+    release.set_value();
+
+    if (!ends_unopened) {
+        REQUIRE_MESSAGE(right.WaitBytes(hash, "g2-a", kWait), "the group was lost on the via");
+        left.Send(hash, DataType::kExistingStream, 2, Bytes("g2-b"));
+        REQUIRE_MESSAGE(right.WaitBytes(hash, "g2-b", kWait), "the rest of the group was lost on the via");
+        left.EndGroup(hash, 2);
+    }
+    CHECK_MESSAGE(via.WaitSubscribeTracks("edge-right", via_tracks - 1, kWait),
+                  "the via kept the old path after the group ended");
 }
