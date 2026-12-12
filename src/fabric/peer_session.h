@@ -211,7 +211,7 @@ namespace moq::fabric {
 
       private:
         Engine& manager_;
-        StatusValue status_{ StatusValue::kConnecting };
+        std::atomic<StatusValue> status_{ StatusValue::kConnecting };
 
         bool is_inbound_{ false };
         std::atomic<bool> connection_closed_{ false };

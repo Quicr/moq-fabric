@@ -126,7 +126,7 @@ namespace moq::fabric {
         PeerSnapshot peer;
         peer.session_id = connection ? connection->Id() : 0;
         peer.origin = is_inbound_ ? PeerOrigin::kAccepted : PeerOrigin::kDialed;
-        switch (status_) {
+        switch (status_.load()) {
             case StatusValue::kConnecting:
                 peer.status = PeerLinkStatus::kConnecting;
                 break;
@@ -656,8 +656,8 @@ namespace moq::fabric {
                                             static_cast<int>(version));
                         remote_node_info_ = connect.node_info;
 
-                        const bool became_connected = status_ != StatusValue::kConnected;
-                        status_ = StatusValue::kConnected;
+                        const bool became_connected =
+                          status_.exchange(StatusValue::kConnected) != StatusValue::kConnected;
                         if (became_connected) {
                             NoteConnected();
                         }
@@ -681,8 +681,8 @@ namespace moq::fabric {
 
                             // Connected before node and subscribe sync so the better-path SNS can be
                             // sent on this session. Sending it while still connecting drops it.
-                            const bool became_connected = status_ != StatusValue::kConnected;
-                            status_ = StatusValue::kConnected;
+                            const bool became_connected =
+                              status_.exchange(StatusValue::kConnected) != StatusValue::kConnected;
                             if (became_connected) {
                                 NoteConnected();
                             }
@@ -835,8 +835,7 @@ namespace moq::fabric {
 
         if (is_inbound_) {
             SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is ready", conn_id);
-            if (status_ != StatusValue::kConnected) {
-                status_ = StatusValue::kConnected;
+            if (status_.exchange(StatusValue::kConnected) != StatusValue::kConnected) {
                 NoteConnected();
                 manager_.SessionChanged(GetSessionId(), status_, remote_node_info_);
             }
