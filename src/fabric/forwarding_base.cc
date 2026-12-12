@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 #include <utility>
 
 namespace moq::fabric {
@@ -43,6 +44,14 @@ namespace moq::fabric {
             return cost;
         }
 
+        /// Lower is preferred: cost first, then hop count, then total sRTT.
+        using PathRank = std::tuple<uint64_t, std::size_t, uint64_t>;
+
+        PathRank RankPath(const NodeInfo& info, const std::shared_ptr<PeerSession>& session)
+        {
+            return { SelectionCost(info, session), info.path.size(), info.SumSrtt() };
+        }
+
         /// Distance 1..32767 through a 16-bit ring. Zero is newer than 65535.
         bool SequenceIsNewer(std::uint16_t received, std::uint16_t stored)
         {
@@ -50,9 +59,12 @@ namespace moq::fabric {
             return distance >= 1 && distance <= 32767;
         }
 
+        constexpr uint8_t kNamespaceKind = 0x1;
+        constexpr uint8_t kTrackKind = 0x2;
+
         uint8_t AnnounceKind(const AnnounceInfo& announce_info)
         {
-            return (announce_info.details.flags & 1) != 0 ? static_cast<uint8_t>(0x1) : static_cast<uint8_t>(0x2);
+            return (announce_info.details.flags & 1) != 0 ? kNamespaceKind : kTrackKind;
         }
     } // namespace
 
@@ -792,15 +804,7 @@ namespace moq::fabric {
              * Equal metric, hop count, and sRTT keep the peer already selected, so a repeated
              * advertisement does not move streams.
              */
-            const auto candidate_metric = SelectionCost(node_item.node_info, candidate);
-            const auto best_metric = SelectionCost(best_node_info, best_peer_session.lock());
-            const auto candidate_hops = node_item.node_info.path.size();
-            const auto best_hops = best_node_info.path.size();
-            const bool lower_metric = candidate_metric < best_metric;
-            const bool same_metric_fewer_hops = candidate_metric == best_metric && candidate_hops < best_hops;
-            const bool same_metric_hops_lower_rtt = candidate_metric == best_metric && candidate_hops == best_hops &&
-                                                    node_item.node_info.SumSrtt() < best_node_info.SumSrtt();
-            if (lower_metric || same_metric_fewer_hops || same_metric_hops_lower_rtt) {
+            if (RankPath(node_item.node_info, candidate) < RankPath(best_node_info, best_peer_session.lock())) {
                 is_updated = true;
                 best_peer_session = candidate;
                 best_node_info = node_item.node_info;

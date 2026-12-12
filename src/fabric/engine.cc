@@ -72,30 +72,6 @@ namespace moq::fabric {
             return std::filesystem::temp_directory_path() / file;
         }
 
-        TrackName ToTrackName(const TrackIdentity& track)
-        {
-            TrackName out;
-            out.name = track.name;
-            out.scope_id = track.scope_id;
-            for (const auto& entry : track.name_space.GetEntries()) {
-                out.name_space.emplace_back(entry.begin(), entry.end());
-            }
-            return out;
-        }
-
-        NameSpace ToNamespace(const std::vector<std::vector<uint8_t>>& entries)
-        {
-            if (entries.empty()) {
-                return {};
-            }
-            return NameSpace(entries);
-        }
-
-        FullName ToFullName(const TrackName& name)
-        {
-            return { ToNamespace(name.name_space), name.name, name.scope_id };
-        }
-
         ForwardingBase::StreamKey SubgroupStreamKey(uint64_t group_id, uint64_t subgroup_id)
         {
             return { .a = group_id, .b = subgroup_id };

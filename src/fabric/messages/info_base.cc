@@ -2,60 +2,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "info_base.h"
+#include "wire.h"
 
 #include <stdexcept>
 
 namespace moq::fabric {
-    namespace {
-        template<typename T>
-        T Read(std::span<const uint8_t>::iterator& it, const std::span<const uint8_t>::iterator end)
-        {
-            if (static_cast<std::size_t>(end - it) < sizeof(T)) {
-                throw std::out_of_range("Info message truncated");
-            }
-
-            const T value = ValueOf<T>({ it, it + static_cast<std::ptrdiff_t>(sizeof(T)) });
-            it += sizeof(T);
-            return value;
-        }
-
-        template<typename T>
-        void Append(std::vector<uint8_t>& data, const T& value)
-        {
-            const auto bytes = BytesOf(value);
-            data.insert(data.end(), bytes.rbegin(), bytes.rend());
-        }
-
-        uint32_t NameSize(const TrackIdentity& track)
-        {
-            return 1 + sizeof(uint16_t) * static_cast<uint32_t>(track.name_space.GetEntries().size()) +
-                   static_cast<uint32_t>(track.name_space.size()) + sizeof(uint16_t) +
-                   static_cast<uint32_t>(track.name.size());
-        }
-
-        void AppendName(std::vector<uint8_t>& data, const TrackIdentity& track)
-        {
-            const auto& entries = track.name_space.GetEntries();
-            data.push_back(static_cast<uint8_t>(entries.size()));
-            for (const auto& entry : entries) {
-                Append(data, static_cast<uint16_t>(entry.size()));
-                data.insert(data.end(), entry.begin(), entry.end());
-            }
-
-            Append(data, static_cast<uint16_t>(track.name.size()));
-            if (!track.name.empty()) {
-                data.insert(data.end(), track.name.begin(), track.name.end());
-            }
-        }
-
-        void WriteHeader(std::vector<uint8_t>& data, MsgType type, uint32_t size)
-        {
-            data.reserve(kCommonHeadersSize + size);
-            data.push_back(kProtocolVersion);
-            Append(data, static_cast<uint16_t>(type));
-            Append(data, size);
-        }
-    }
+    using wire::Append;
+    using wire::Read;
 
     template<>
     SubscribeInfo::InfoBase(std::span<const uint8_t> serialized_data)
@@ -82,30 +35,7 @@ namespace moq::fabric {
             details.new_group_request_id = Read<uint64_t>(it, end);
         }
 
-        const auto num_entries = Read<uint8_t>(it, end);
-        std::vector<std::span<const uint8_t>> entries;
-        entries.reserve(num_entries);
-
-        for (uint8_t i = 0; i < num_entries; ++i) {
-            const auto len = Read<uint16_t>(it, end);
-            if (static_cast<std::size_t>(end - it) < len) {
-                throw std::out_of_range("Subscribe namespace entry exceeds serialized data");
-            }
-
-            entries.emplace_back(it, it + len);
-            it += len;
-        }
-
-        track.name_space = NameSpace(std::span<const std::span<const uint8_t>>{ entries });
-
-        const auto name_size = Read<uint16_t>(it, end);
-        if (static_cast<std::size_t>(end - it) < name_size) {
-            throw std::out_of_range("Subscribe name exceeds serialized data");
-        }
-
-        if (name_size != 0) {
-            track.name.assign(it, it + name_size);
-        }
+        wire::ReadName(it, end, track.name_space, track.name);
     }
 
     template<>
@@ -115,7 +45,8 @@ namespace moq::fabric {
                sizeof(track.scope_id.value) + 24 /* namespace, name, and full name hashes */
                + sizeof(details.priority) + sizeof(details.delivery_timeout) + sizeof(details.expires) +
                sizeof(details.forward) + 1 /* new group present */
-               + (details.new_group_request_id.has_value() ? sizeof(uint64_t) : 0) + NameSize(track);
+               + (details.new_group_request_id.has_value() ? sizeof(uint64_t) : 0) +
+               wire::NameSize(track.name_space, track.name);
     }
 
     template<>
@@ -131,7 +62,8 @@ namespace moq::fabric {
         std::vector<uint8_t> data;
         const auto size = SizeBytes();
         if (include_common_header) {
-            WriteHeader(data, withdraw ? MsgType::kSubscribeInfoWithdrawn : MsgType::kSubscribeInfoAdvertised, size);
+            wire::WriteHeader(
+              data, withdraw ? MsgType::kSubscribeInfoWithdrawn : MsgType::kSubscribeInfoAdvertised, size);
         } else {
             data.reserve(size);
         }
@@ -151,7 +83,7 @@ namespace moq::fabric {
         if (details.new_group_request_id.has_value()) {
             Append(data, *details.new_group_request_id);
         }
-        AppendName(data, track);
+        wire::AppendName(data, track.name_space, track.name);
         return data;
     }
 
@@ -164,32 +96,7 @@ namespace moq::fabric {
         track.source_node_id = Read<uint64_t>(it, end);
         track.scope_id = ScopeId{ Read<uint64_t>(it, end) };
         track.fullname_hash = Read<uint64_t>(it, end);
-
-        const auto num_entries = Read<uint8_t>(it, end);
-        std::vector<std::span<const uint8_t>> entries;
-        entries.reserve(num_entries);
-
-        for (uint8_t i = 0; i < num_entries; ++i) {
-            const auto len = Read<uint16_t>(it, end);
-            if (static_cast<std::size_t>(end - it) < len) {
-                throw std::out_of_range("Announce namespace entry exceeds serialized data");
-            }
-
-            entries.emplace_back(it, it + len);
-            it += len;
-        }
-
-        track.name_space = NameSpace(std::span<const std::span<const uint8_t>>{ entries });
-
-        const auto name_size = Read<uint16_t>(it, end);
-        if (static_cast<std::size_t>(end - it) < name_size) {
-            throw std::out_of_range("Announce name exceeds serialized data");
-        }
-
-        if (name_size != 0) {
-            track.name.assign(it, it + name_size);
-            it += name_size;
-        }
+        wire::ReadName(it, end, track.name_space, track.name);
 
         details.flags = Read<uint8_t>(it, end);
         const auto encoding = Read<uint8_t>(it, end);
@@ -203,7 +110,7 @@ namespace moq::fabric {
     uint32_t AnnounceInfo::SizeBytes() const
     {
         return sizeof(track.source_node_id) + sizeof(track.scope_id.value) + sizeof(track.fullname_hash) +
-               NameSize(track) + 2;
+               wire::NameSize(track.name_space, track.name) + 2;
     }
 
     template<>
@@ -212,7 +119,8 @@ namespace moq::fabric {
         std::vector<uint8_t> data;
         const auto size = SizeBytes();
         if (include_common_header) {
-            WriteHeader(data, withdraw ? MsgType::kAnnounceInfoWithdrawn : MsgType::kAnnounceInfoAdvertised, size);
+            wire::WriteHeader(
+              data, withdraw ? MsgType::kAnnounceInfoWithdrawn : MsgType::kAnnounceInfoAdvertised, size);
         } else {
             data.reserve(size);
         }
@@ -220,7 +128,7 @@ namespace moq::fabric {
         Append(data, track.source_node_id);
         Append(data, track.scope_id.value);
         Append(data, track.fullname_hash);
-        AppendName(data, track);
+        wire::AppendName(data, track.name_space, track.name);
         data.push_back(details.flags);
         data.push_back(static_cast<uint8_t>(details.encoding));
         return data;

@@ -146,6 +146,32 @@ namespace moq::fabric {
         ScopeId scope_id;
     };
 
+    inline NameSpace ToNamespace(const std::vector<std::vector<uint8_t>>& entries)
+    {
+        if (entries.empty()) {
+            return {};
+        }
+        return NameSpace(entries);
+    }
+
+    inline FullName ToFullName(const TrackName& name)
+    {
+        return { ToNamespace(name.name_space), name.name, name.scope_id };
+    }
+
+    /// Takes any track with a NameSpace `name_space`, a `name`, and a `scope_id`.
+    template<typename Track>
+    TrackName ToTrackName(const Track& track)
+    {
+        TrackName out;
+        out.name = track.name;
+        out.scope_id = track.scope_id;
+        for (const auto& entry : track.name_space.GetEntries()) {
+            out.name_space.emplace_back(entry.begin(), entry.end());
+        }
+        return out;
+    }
+
     /// A full-name hash is unique only inside one scope.
     struct TrackKey
     {
