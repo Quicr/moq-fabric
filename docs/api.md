@@ -20,6 +20,7 @@ Everything below is in namespace `moq::fabric`. The wire format is described in 
 - [Subscribes](#subscribes)
 - [Objects](#objects)
 - [Track status](#track-status)
+- [Fetch](#fetch)
 - [Delegate](#delegate)
 - [Two relays, one object](#two-relays-one-object)
 - [Examples](#examples)
@@ -506,7 +507,49 @@ void OnPeerTrackStatus(const moq::fabric::PeerRequest& request, const moq::fabri
 | Constant | Code | When |
 | --- | --- | --- |
 | `kRequestInternalError` | `0x0` | A relay on the way does not have a route to the publisher, or the publisher left the node table. |
-| `kRequestTimeout` | `0x2` | The answer did not arrive within `Config::request_timeout_ms`. Timeouts are checked every half `check_interval_ms`, so the error can arrive up to that much later. |
+| `kRequestTimeout` | `0x2` | The answer did not arrive within `Config::request_timeout_ms`, or a fetch stream did not start in that time. Timeouts are checked every half `check_interval_ms`, so the error can arrive up to that much later. |
+
+## Fetch
+
+`Fetch` asks the node that announced a track for a range of its objects. That node is chosen the same way as for [track status](#track-status). `FetchParams` holds the priority, the group order, and the start and end locations. The library copies the locations without interpreting them. Resolve a joining fetch to a standalone range before passing it here.
+
+```cpp
+moq::fabric::FetchParams params;
+params.start = moq::fabric::Location{ 10, 0 };
+params.end = moq::fabric::Location{ 12, 0 };
+const auto request_id = peers.Fetch(camera, params);
+```
+
+The requester receives these callbacks for `request_id`:
+
+| Callback | Meaning |
+| --- | --- |
+| `OnPeerFetchOk(request_id, ok, encoding)` | The publisher's `FETCH_OK`. `encoding` is the MoQT draft the publisher announced. It can arrive before, between, or after the data callbacks. |
+| `OnPeerFetchData(request_id, data)` | Bytes of the fetch stream, in order. Chunks do not follow object boundaries. |
+| `OnPeerFetchEnd(request_id, reset)` | The stream ended. `reset` is true when it was reset or the session carrying it was lost. |
+| `OnPeerRequestError(request_id, error)` | The fetch failed. It is the last callback for `request_id`. When the stream had started, `OnPeerFetchEnd(request_id, true)` may come first, or not at all. |
+
+`CancelFetch(request_id)` stops a fetch and tells the publisher. A callback that a peering thread has already started can still arrive after `CancelFetch` returns.
+
+The publishing relay receives `OnPeerFetch(request, name, params)`. It can call `AcceptFetch`, `SendFetchData`, and `EndFetch` in any order, from the callback or later. A relay that serves a cached range before it knows the end location sends the objects first:
+
+```cpp
+void OnPeerFetch(const moq::fabric::PeerRequest& request,
+                 const moq::fabric::TrackName& name,
+                 const moq::fabric::FetchParams& params) override
+{
+    for (const auto& object : cache_.Range(name, params.start, params.end)) {
+        peers_.SendFetchData(request, object);
+    }
+    peers_.EndFetch(request);
+
+    moq::fabric::FetchOk ok;
+    ok.end = cache_.Largest(name);
+    peers_.AcceptFetch(request, ok);
+}
+```
+
+The first `SendFetchData` opens the stream. `EndFetch` without data opens and finishes a stream that carries only the fabric header. `SendFetchData` returns false once the fetch is cancelled or ended, or when the requester is unreachable. `OnPeerFetchCancel(request)` reports a cancel from the requester, a requester that left the node table, a lost session, and a stream that failed to open. `RejectRequest` fails the fetch and resets its stream. `AcceptFetch` does not keep state, so a FETCH_OK sent after a cancel reaches the requester, which ignores it.
 
 ## Delegate
 
@@ -540,6 +583,12 @@ class Delegate {
                                     std::uint64_t stream_id,
                                     bool reset);
 
+    virtual void OnPeerFetch(const PeerRequest& request, const TrackName& name, const FetchParams& params);
+    virtual void OnPeerFetchCancel(const PeerRequest& request);
+    virtual void OnPeerFetchOk(std::uint64_t request_id, const FetchOk& ok, Encoding encoding);
+    virtual void OnPeerFetchData(std::uint64_t request_id, std::shared_ptr<const std::vector<uint8_t>> data);
+    virtual void OnPeerFetchEnd(std::uint64_t request_id, bool reset);
+
     virtual void OnPeerTrackStatus(const PeerRequest& request, const TrackName& name);
     virtual void OnPeerTrackStatusOk(std::uint64_t request_id, const TrackStatusOk& ok);
     virtual void OnPeerRequestError(std::uint64_t request_id, const RequestError& error);
@@ -561,6 +610,11 @@ Callbacks report every scope. An application that serves one scope checks `scope
 | `OnPeerTrack` | A peer announced or withdrew one track. `encoding` is the publisher's MoQT draft. |
 | `OnPeerData` | Object bytes for a name this node subscribed to. `session_id` and `stream_id` identify the ingress stream. |
 | `OnPeerStreamClosed` | The peer closed the stream that carried objects for `track_hash`, or the ingress session was purged. |
+| `OnPeerFetch` | A peer asked for objects of a track that this node announced, itself or through a namespace. See [Fetch](#fetch). |
+| `OnPeerFetchCancel` | That fetch was cancelled, or its requester or session was lost. Stop sending its objects. |
+| `OnPeerFetchOk` | The publisher's answer to `Fetch`. |
+| `OnPeerFetchData` | Bytes of the fetch stream for a `Fetch` that this node sent. |
+| `OnPeerFetchEnd` | That fetch stream ended. |
 | `OnPeerTrackStatus` | A peer asked about a track that this node announced, itself or through a namespace. Answer with `AnswerTrackStatus` or `RejectRequest`. |
 | `OnPeerTrackStatusOk` | The answer to `RequestTrackStatus`. |
 | `OnPeerRequestError` | A request that this node sent failed. This is the last callback for that id. |

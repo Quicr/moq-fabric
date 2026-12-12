@@ -45,7 +45,8 @@ These behaviors are outside the current library:
 - Opening peers on demand, probing reachability, or applying an administrative policy to an advertisement
 - Redirecting a client with a MoQ GOAWAY
 - Carrying a raw MoQ subscribe or a raw MoQ parameter block
-- Carrying parameters or track properties on a track status answer
+- Carrying parameters or track properties on `FETCH_OK` or on a track status answer
+- A joining fetch. The requester turns it into a standalone range before it sends the fetch
 
 ## Transport
 
@@ -56,6 +57,7 @@ QUIC connections use the ALPN `moq-fabric-xx`. `xx` goes up by one with each cha
 | `moq-fabric` | Releases through 0.1.4 |
 | `moq-fabric-01` | Adds the scope ID to `SUBSCRIBE_INFO`, `ANNOUNCE_INFO`, and the data headers |
 | `moq-fabric-02` | Adds `TRACK_STATUS`, `TRACK_STATUS_OK`, and `REQUEST_ERROR` |
+| `moq-fabric-03` | Adds `FETCH`, `FETCH_OK`, `FETCH_CANCEL`, and fetch streams |
 
 Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
 
@@ -219,8 +221,9 @@ An object is the application payload plus a fabric header on a datagram and on t
 | `kDatagram` | 0 | One unreliable datagram. The header is 22 bytes |
 | `kExistingStream` | 1 | Bytes on a stream that already started. No header is written |
 | `kNewStream` | 2 | First bytes of a new unidirectional stream. The header is 27 bytes |
+| `kFetchNewStream` | 4 | First bytes of a fetch stream. The header is 19 bytes. See [Requests](#requests) |
 
-`kControlSignaling`, `kFetchNewStream`, and `kFetchExistingStream` are enumerators and are not sent.
+`kControlSignaling` and `kFetchExistingStream` are enumerators and are not sent.
 
 `ttl` is milliseconds and is carried on a new stream. `priority` is the QUIC priority of a stream this node opens.
 
@@ -230,7 +233,10 @@ A datagram is delivered with `is_new_stream` false and no stream id. The first o
 
 ## Requests
 
-A request asks one node about a track, and that node answers it once. A track status request carries the scope and name of the track. Its answer carries the group order and, when the track has objects, the largest location.
+A request asks one node about a track, and that node answers it once. There are two kinds:
+
+- A track status request carries the scope and name of the track. Its answer carries the group order and, when the track has objects, the largest location.
+- A fetch carries the scope and name of the track, a priority, a group order, and a start and end location. Its answer is `FETCH_OK`, and its objects travel on a fetch stream. The library copies the locations without interpreting them.
 
 The requester picks the node to ask from its announcements:
 
@@ -245,10 +251,18 @@ A relay delivers a message whose destination is its own node. It sends any other
 
 The requester fails a request that is still waiting for its answer:
 
-- With code `0x2` when the answer does not arrive within `Config::request_timeout_ms`
-- With code `0x0` when the destination leaves the node table
+- With code `0x2` when the answer does not arrive within `Config::request_timeout_ms`. For a fetch, the stream also has to start within that time
+- With code `0x0` when the destination leaves the node table before a fetch stream has started
 
 Error codes are MoQT REQUEST_ERROR codes. The library sends only `0x0` and `0x2` itself. The publisher's application chooses any other code.
+
+### Fetch streams
+
+The publisher sends a fetch's objects on one unidirectional stream. The stream starts with a fabric header that names the requester and the request id. A relay opens one egress stream on the session that path selection chose for the requester, and copies the header and the bytes onto it unchanged. A path change leaves a stream on the session it opened on. When the ingress session of a forwarded fetch stream is lost, the relay resets the egress stream. A relay without a route to the requester drops the stream. When opening the egress stream fails, the relay sends `REQUEST_ERROR` code `0x0` to the requester.
+
+`FETCH_OK` is a separate message. The publisher sends it whenever it knows the end location: before, during, or after the stream. A relay that serves the start of a range from cache can begin the stream before it knows that location. The requester keeps a fetch until it has both `FETCH_OK` and the end of the stream. A fetch without objects is a stream that carries only the header.
+
+`REQUEST_ERROR` ends a fetch at any point, and the publisher resets the stream if it is open. The requester drops stream bytes that arrive after the fetch has ended. It sends `FETCH_CANCEL` to the publisher when it ends a fetch first: on `CancelFetch`, on a timeout, when its fetch stream is reset, or when the session carrying the stream is lost. A fetch whose stream was reset before `FETCH_OK` still waits for its answer, and fails with code `0x2` when none comes. The publisher stops on `FETCH_CANCEL`, and also when the requester leaves the node table or the session carrying the stream is lost.
 
 ## Messages
 
@@ -282,6 +296,9 @@ The version byte stays 1 and is not checked. The ALPN number marks each wire-bre
 | 12 | `TRACK_STATUS` |
 | 13 | `TRACK_STATUS_OK` |
 | 14 | `REQUEST_ERROR` |
+| 15 | `FETCH` |
+| 16 | `FETCH_OK` |
+| 17 | `FETCH_CANCEL` |
 
 ### Connect
 
@@ -461,6 +478,42 @@ REQUEST_ERROR {
 }
 ```
 
+```text
+FETCH {
+    COMMON_CONTROL_HEADER type = 15,
+
+    ROUTE,
+    scope_id(8),
+    priority(1),
+    group_order(1),            // 1 ascending, 2 descending
+    start_group(8),
+    start_object(8),
+    end_group(8),
+    end_object(8),
+    NAME,
+}
+```
+
+```text
+FETCH_OK {
+    COMMON_CONTROL_HEADER type = 16,
+
+    ROUTE,
+    group_order(1),
+    end_of_track(1),           // 1 when the range reaches the end of the track
+    end_group(8),
+    end_object(8),
+}
+```
+
+```text
+FETCH_CANCEL {
+    COMMON_CONTROL_HEADER type = 17,
+
+    ROUTE,
+}
+```
+
 ### Data header
 
 A datagram and the start of a stream begin with `header_len`, which counts every byte of the fabric header, including itself. The payload starts at that offset. There is no separate payload length. A datagram ends at the QUIC datagram. A stream continues until the peer finishes or resets it.
@@ -491,11 +544,25 @@ DATA_NEW_STREAM {
 
 Later objects on that stream are payload bytes only.
 
+```text
+DATA_FETCH_STREAM {
+    header_len(1) = 19,
+    type(1) = 4,
+    requester_node_id(8),
+    request_id(8),
+    priority(1),
+    payload(...),
+}
+```
+
+Later bytes on a fetch stream are payload only.
+
 | Data type | Header bytes |
 | --- | --- |
 | Datagram | 22 |
 | New stream | 27, once, at the start of the stream |
 | Existing stream | 0 |
+| Fetch stream | 19, once, at the start of the stream |
 
 ## Connection establishment
 
@@ -503,7 +570,7 @@ Later objects on that stream are payload bytes only.
 sequenceDiagram
     participant A as Dialer
     participant B as Acceptor
-    A->>B: QUIC handshake, ALPN moq-fabric-02
+    A->>B: QUIC handshake, ALPN moq-fabric-03
     A->>B: Open bidirectional stream
     A->>B: CONNECT(mode=Both, node=A, path=[])
     B->>A: CONNECT_RESPONSE(code=0, node=B, path=[])

@@ -141,4 +141,29 @@ namespace moq::fabric {
         impl_->engine.RejectRequest(request, error);
     }
 
+    std::optional<std::uint64_t> PeerManager::Fetch(const TrackName& name, const FetchParams& params)
+    {
+        return impl_->engine.Fetch(name, params);
+    }
+
+    void PeerManager::CancelFetch(std::uint64_t request_id)
+    {
+        impl_->engine.CancelFetch(request_id);
+    }
+
+    void PeerManager::AcceptFetch(const PeerRequest& request, const FetchOk& ok)
+    {
+        impl_->engine.AcceptFetch(request, ok);
+    }
+
+    bool PeerManager::SendFetchData(const PeerRequest& request, std::shared_ptr<const std::vector<uint8_t>> data)
+    {
+        return impl_->engine.SendFetchData(request, std::move(data));
+    }
+
+    void PeerManager::EndFetch(const PeerRequest& request, bool reset)
+    {
+        impl_->engine.EndFetch(request, reset);
+    }
+
 } // namespace moq::fabric
