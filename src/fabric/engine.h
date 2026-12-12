@@ -85,6 +85,9 @@ namespace moq::fabric {
         void ForwardingBaseSyncPeer(PeerSession& peer_session);
         void SnsReceived(PeerSession& peer_session, const SubscribeNodeSet& sns, bool withdraw = false);
 
+        /// No stream from the peer uses this SNS any more. Drops the SNS if the peer has withdrawn it.
+        void SnsUnused(PeerSessionId peer_session_id, SubscribeNodeSetId sns);
+
         void CloseStream(PeerSessionId peer_session_id,
                          SubscribeNodeSetId sns,
                          uint64_t stream_id,
@@ -193,6 +196,7 @@ namespace moq::fabric {
                                  NodeIdValueType except_node);
         void ReleaseDrainedClient(TrackKey track, PeerSessionId session_id);
         void ReleaseDrainedPeerEgress(PeerSessionId ingress_id, SubscribeNodeSetId sns, PeerSessionId egress_id);
+        void DropIngressSns(PeerSessionId ingress_id, SubscribeNodeSetId sns);
 
         static void CloseFibStreams(ForwardingBase::FibEntry& entry);
         /// Tell the delegate that streams delivered from a purged session will not close on their own.

@@ -1555,23 +1555,15 @@ namespace moq::fabric {
         std::unique_lock ib_lock(info_base_->mutex_);
 
         if (withdraw) {
-            auto it = info_base_->peer_fib_.find({ peer_session.GetSessionId(), sns.id });
-            if (it != info_base_->peer_fib_.end()) {
-                for (auto& [out_peer_sess_id, entry] : it->second) {
-                    if (out_peer_sess_id == 0)
-                        continue;
-
-                    CloseFibStreams(entry);
-
-                    auto out_peer_sess = entry.peer_session.lock();
-                    out_peer_sess->RemovePeerSnsSourceNode(peer_session.GetSessionId(), sns.id, 0);
-                }
-
-                info_base_->peer_fib_.erase(it);
+            // The control stream can pass the object streams. The SNS stays until the streams that use it end.
+            if (peer_session.ReceivingOn(sns.id)) {
+                info_base_->withdrawn_sns_.emplace(peer_session.GetSessionId(), sns.id);
+            } else {
+                DropIngressSns(peer_session.GetSessionId(), sns.id);
             }
-
             return;
         }
+        info_base_->withdrawn_sns_.erase({ peer_session.GetSessionId(), sns.id });
 
         auto [fib_it, new_ingress] = info_base_->peer_fib_.try_emplace({ peer_session.GetSessionId(), sns.id });
         if (new_ingress) {
@@ -2583,6 +2575,30 @@ namespace moq::fabric {
         if (fib->second.empty()) {
             info_base_->peer_fib_.erase(fib);
         }
+    }
+
+    void Engine::SnsUnused(PeerSessionId peer_session_id, SubscribeNodeSetId sns)
+    {
+        std::lock_guard engine_lock(mutex_);
+        std::lock_guard ib_lock(info_base_->mutex_);
+        if (info_base_->withdrawn_sns_.erase({ peer_session_id, sns }) != 0) {
+            DropIngressSns(peer_session_id, sns);
+        }
+    }
+
+    void Engine::DropIngressSns(PeerSessionId ingress_id, SubscribeNodeSetId sns)
+    {
+        const auto fib = info_base_->peer_fib_.find({ ingress_id, sns });
+        if (fib == info_base_->peer_fib_.end()) {
+            return;
+        }
+        for (auto& [_, entry] : fib->second) {
+            CloseFibStreams(entry);
+            if (const auto out = entry.peer_session.lock()) {
+                out->RemovePeerSnsSourceNode(ingress_id, sns, 0);
+            }
+        }
+        info_base_->peer_fib_.erase(fib);
     }
 
     void Engine::CloseFibStreams(ForwardingBase::FibEntry& entry)
