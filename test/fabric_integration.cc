@@ -563,9 +563,7 @@ namespace {
 
         void Unsubscribe(TrackId track) { node_->Unsubscribe(track.scope, track.hash); }
 
-        void Unsubscribe(std::uint64_t track_hash) { node_->Unsubscribe(track_hash); }
-
-        bool HasSubscribers(std::uint64_t track_hash) const { return node_->HasSubscribers(track_hash); }
+        bool HasSubscribers(TrackId track) const { return node_->HasSubscribers(track.scope, track.hash); }
 
         /// Runs inside OnPeerSubscribe and OnPeerUnsubscribe. Set it before the peers connect.
         void OnSubscribeChange(std::function<void(bool subscribed)> hook)
