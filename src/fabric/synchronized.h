@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <shared_mutex>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -92,5 +93,35 @@ namespace moq::fabric {
         mutable Mutex mutex_;
         T value_{};
     };
+
+    namespace detail {
+        template<typename T, typename Mutex>
+        auto LockOne(Synchronized<T, Mutex>& value)
+        {
+            return value.WLock();
+        }
+
+        template<typename T, typename Mutex>
+        auto LockOne(const Synchronized<T, Mutex>& value)
+        {
+            return value.RLock();
+        }
+    } // namespace detail
+
+    /**
+     * @brief Locks several Synchronized values in argument order and returns their guards.
+     *
+     * @details A const argument gets a read lock and any other gets a write lock. Every caller that
+     *      holds two of the same values must take them in one global order, here and in code that
+     *      locks them one at a time. Passing the same value twice deadlocks.
+     *
+     *      auto [sessions, tables] = AcquireLocked(sessions_, std::as_const(tables_));
+     */
+    template<typename... Values>
+    auto AcquireLocked(Values&... values)
+    {
+        // A braced list is evaluated left to right, so the locks are taken in argument order.
+        return std::tuple<decltype(detail::LockOne(values))...>{ detail::LockOne(values)... };
+    }
 
 } // namespace moq::fabric

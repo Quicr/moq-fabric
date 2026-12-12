@@ -9,10 +9,12 @@
 #include <chrono>
 #include <future>
 #include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace moq::fabric;
@@ -110,4 +112,86 @@ TEST_CASE("Binding a thread-confined value moves it to the new owner")
     confined.Unbind();
     CHECK_FALSE(confined.OnOwnerThread());
     CHECK(confined.Unchecked() == 4);
+}
+
+namespace {
+    // Logs the order in which instances are locked. Ids follow construction order.
+    struct RecordingMutex
+    {
+        static inline std::vector<int> log;
+        static inline int next_id = 0;
+
+        int id{ next_id++ };
+        std::mutex mutex;
+
+        void lock()
+        {
+            mutex.lock();
+            log.push_back(id);
+        }
+        void unlock() { mutex.unlock(); }
+    };
+}
+
+TEST_CASE("AcquireLocked locks its arguments in argument order")
+{
+    Synchronized<int, RecordingMutex> first(1);
+    Synchronized<int, RecordingMutex> second(2);
+    Synchronized<int, RecordingMutex> third(3);
+    const int first_id = RecordingMutex::next_id - 3;
+    RecordingMutex::log.clear();
+
+    {
+        auto [c, a, b] = AcquireLocked(third, first, second);
+        CHECK(*a + *b + *c == 6);
+    }
+    CHECK(RecordingMutex::log == std::vector<int>{ first_id + 2, first_id, first_id + 1 });
+}
+
+TEST_CASE("AcquireLocked takes a read lock for a const argument")
+{
+    Synchronized<std::vector<int>> writable;
+    Synchronized<int, std::shared_mutex> readable(9);
+
+    auto [vec, nine] = AcquireLocked(writable, std::as_const(readable));
+    static_assert(!std::is_const_v<std::remove_reference_t<decltype(*vec)>>);
+    static_assert(std::is_const_v<std::remove_reference_t<decltype(*nine)>>);
+    vec->push_back(*nine);
+    CHECK(vec->front() == 9);
+
+    // A shared lock lets another reader in while this one is held.
+    auto other = std::async(std::launch::async, [&] { return *readable.RLock(); });
+    REQUIRE(other.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(other.get() == 9);
+}
+
+TEST_CASE("AcquireLocked gives a consistent view of two values that change together")
+{
+    constexpr int kTotal = 1000;
+    constexpr int kMoves = 20000;
+    Synchronized<int> left(kTotal);
+    Synchronized<int> right(0);
+
+    auto mover = [&](int step) {
+        for (int i = 0; i < kMoves; ++i) {
+            auto [l, r] = AcquireLocked(left, right);
+            *l -= step;
+            *r += step;
+        }
+    };
+    std::thread forward(mover, 1);
+    std::thread back(mover, -1);
+
+    int bad_sums = 0;
+    for (int i = 0; i < kMoves; ++i) {
+        auto [l, r] = AcquireLocked(std::as_const(left), std::as_const(right));
+        if (*l + *r != kTotal) {
+            ++bad_sums;
+        }
+    }
+    forward.join();
+    back.join();
+
+    CHECK(bad_sums == 0);
+    CHECK(left.Copy() + right.Copy() == kTotal);
 }
