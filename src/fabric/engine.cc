@@ -930,11 +930,6 @@ namespace moq::fabric {
         }
     }
 
-    std::set<NodeIdValueType> Engine::GetOriginNodeId(FullName full_name)
-    {
-        return info_base_->GetAnnounceIds(full_name.scope_id, full_name.name_space, full_name.name, false);
-    }
-
     void Engine::EndSubgroup(TrackKey track, uint64_t group_id, uint64_t subgroup_id, bool reset)
     {
         std::lock_guard lock(info_base_->mutex_);

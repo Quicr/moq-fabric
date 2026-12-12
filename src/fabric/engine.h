@@ -10,8 +10,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
-#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -67,18 +65,6 @@ namespace moq::fabric {
         void Subscribe(const TrackName& name, const SubscribeParams& params);
         void UpdateSubscribe(const TrackName& name, const SubscribeParams& params);
         void Unsubscribe(TrackKey track);
-
-        enum class NodeChannelStatus : uint8_t
-        {
-            kOk = 0,
-            kErrorExists,
-        };
-
-        NodeChannelStatus CreateNodeChannel(NodeIdValueType node_id);
-        NodeChannelStatus CloseNodeChannel(NodeIdValueType node_id);
-        NodeChannelStatus SendToNodeChannel(NodeIdValueType node_id, std::span<const uint8_t> data);
-
-        std::set<NodeIdValueType> GetOriginNodeId(FullName full_name);
 
         bool HasSubscribers(TrackKey track) const;
 
