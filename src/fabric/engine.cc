@@ -685,13 +685,10 @@ namespace moq::fabric {
 
             std::shared_ptr<PeerSession> session;
             PeerSessionId egress_id{ 0 };
-            std::shared_ptr<QuicStream> stream;
+            EgressStream egress;
             bool open_stream{ false };
-            bool close_after_send{ false };
-            bool reset_after_send{ false };
             ForwardingBase::StreamKey key{};
             std::shared_ptr<std::vector<uint8_t>> data;
-            std::vector<std::shared_ptr<std::vector<uint8_t>>> pending;
         };
 
         std::vector<Step> steps;
@@ -773,7 +770,7 @@ namespace moq::fabric {
                             // the connection thread inserts the stream.
                             entry.ArmOpen(step.key);
                         } else {
-                            step.stream = sid_it->second;
+                            step.egress.stream = sid_it->second;
                         }
                     }
 
@@ -845,41 +842,19 @@ namespace moq::fabric {
                                           open_attempts,
                                           step = std::move(step)]() mutable {
                 if (step.open_stream) {
-                    auto opened = step.session->CreateStream(data_header.priority);
-                    std::shared_ptr<QuicStream> discard;
-                    {
-                        std::lock_guard lock(info_base_->mutex_);
-                        const auto fib = info_base_->peer_fib_.find({ peer_session_id, data_header.sns_id });
-                        const bool created = opened != nullptr;
-                        if (fib == info_base_->peer_fib_.end() || !created) {
-                            discard = std::move(opened);
-                            if (fib != info_base_->peer_fib_.end()) {
-                                if (const auto entry = fib->second.find(step.egress_id); entry != fib->second.end()) {
-                                    bool ignored = false;
-                                    entry->second.ConsumeOpen(step.key, ignored);
-                                }
-                            }
-                        } else if (const auto entry = fib->second.find(step.egress_id); entry == fib->second.end()) {
-                            discard = std::move(opened);
-                        } else {
-                            const auto [inserted_it, inserted] = entry->second.streams.try_emplace(step.key, opened);
-                            if (!inserted) {
-                                discard = std::move(opened);
-                                step.stream = inserted_it->second;
-                            } else {
-                                step.close_after_send =
-                                  entry->second.ConsumeOpen(step.key, step.reset_after_send, &step.pending);
-                                step.stream = inserted_it->second;
-                                if (step.close_after_send) {
-                                    entry->second.streams.erase(inserted_it);
-                                }
-                            }
-                        }
-                    }
-                    if (discard) {
-                        step.session->CloseStream(discard, StreamClose::kReset);
-                    }
-                    if (step.stream == nullptr) {
+                    step.egress = OpenEgressStream(
+                      *step.session, data_header.priority, step.key, [&]() -> ForwardingBase::FibEntry* {
+                          const auto fib = info_base_->peer_fib_.find({ peer_session_id, data_header.sns_id });
+                          if (fib == info_base_->peer_fib_.end()) {
+                              return nullptr;
+                          }
+                          const auto entry = fib->second.find(step.egress_id);
+                          if (entry == fib->second.end()) {
+                              return nullptr;
+                          }
+                          return &entry->second;
+                      });
+                    if (step.egress.stream == nullptr) {
                         // The connection went away while this open was waiting on its thread.
                         // Keep the original object so the next subscribe refresh sends it.
                         // A live egress retries on a later turn; this callback is already on the
@@ -913,20 +888,60 @@ namespace moq::fabric {
                     }
                 }
 
-                step.session->SendData(
-                  data_header.priority, data_header.ttl, step.stream, eflags, std::move(step.data));
-                for (auto& chunk : step.pending) {
-                    step.session->SendData(
-                      data_header.priority, data_header.ttl, step.stream, eflags, std::move(chunk));
-                }
-                if (step.close_after_send) {
-                    if (step.reset_after_send) {
-                        step.session->CloseStream(step.stream, StreamClose::kReset);
-                    } else {
-                        step.session->FinishStream(step.stream);
+                WriteEgressStream(
+                  *step.session, data_header.priority, data_header.ttl, eflags, step.egress, std::move(step.data));
+            });
+        }
+    }
+
+    Engine::EgressStream Engine::OpenEgressStream(PeerSession& session,
+                                                  uint8_t priority,
+                                                  ForwardingBase::StreamKey key,
+                                                  const std::function<ForwardingBase::FibEntry*()>& entry)
+    {
+        EgressStream egress;
+        auto opened = session.CreateStream(priority);
+        {
+            std::lock_guard lock(info_base_->mutex_);
+            auto* fib = entry();
+            if (fib != nullptr && opened == nullptr) {
+                fib->opening.erase(key);
+            } else if (fib != nullptr) {
+                // try_emplace leaves `opened` alone when the key is already there, so it is reset below.
+                const auto [it, inserted] = fib->streams.try_emplace(key, std::move(opened));
+                egress.stream = it->second;
+                if (inserted) {
+                    egress.close = fib->ConsumeOpen(key, egress.reset, &egress.pending);
+                    if (egress.close) {
+                        fib->streams.erase(it);
                     }
                 }
-            });
+            }
+        }
+        if (opened) {
+            session.CloseStream(opened, StreamClose::kReset);
+        }
+        return egress;
+    }
+
+    void Engine::WriteEgressStream(PeerSession& session,
+                                   uint8_t priority,
+                                   uint32_t ttl,
+                                   const SendFlags& eflags,
+                                   EgressStream& egress,
+                                   std::shared_ptr<std::vector<uint8_t>> data)
+    {
+        session.SendData(priority, ttl, egress.stream, eflags, std::move(data));
+        for (auto& chunk : egress.pending) {
+            session.SendData(priority, ttl, egress.stream, eflags, std::move(chunk));
+        }
+        if (!egress.close) {
+            return;
+        }
+        if (egress.reset) {
+            session.CloseStream(egress.stream, StreamClose::kReset);
+        } else {
+            session.FinishStream(egress.stream);
         }
     }
 
@@ -982,19 +997,14 @@ namespace moq::fabric {
                           std::shared_ptr<const std::vector<uint8_t>> data,
                           int open_attempts)
     {
-        // Same rule as ForwardPeerData: CreateStream waits on the peer connection's packet thread.
         struct Outgoing
         {
             std::shared_ptr<PeerSession> session;
             PeerSessionId session_id{ 0 };
-            std::shared_ptr<QuicStream> stream;
+            EgressStream egress;
             bool open_stream{ false };
-            bool close_after_send{ false };
-            bool reset_after_send{ false };
             ForwardingBase::StreamKey key{};
             std::shared_ptr<std::vector<uint8_t>> data;
-            std::vector<std::shared_ptr<std::vector<uint8_t>>> pending;
-            SubscribeNodeSetId sns_id{ 0 };
         };
 
         std::vector<Outgoing> outgoing;
@@ -1061,7 +1071,6 @@ namespace moq::fabric {
                 Outgoing out;
                 out.session = peer_sess;
                 out.session_id = it->first.second;
-                out.sns_id = fib_entry.out_sns_id;
                 out.data = net_data;
                 if (set_sns_id) {
                     out.data = std::make_shared<std::vector<uint8_t>>(*net_data);
@@ -1083,8 +1092,8 @@ namespace moq::fabric {
                         // the connection thread inserts the stream.
                         fib_entry.ArmOpen(out.key);
                     } else {
-                        out.stream = stream_it->second;
-                        if (out.stream == nullptr) {
+                        out.egress.stream = stream_it->second;
+                        if (out.egress.stream == nullptr) {
                             continue;
                         }
                     }
@@ -1118,46 +1127,15 @@ namespace moq::fabric {
                eflags,
                out = std::move(out)]() mutable {
                   if (out.open_stream) {
-                      auto opened = out.session->CreateStream(priority);
-                      std::shared_ptr<QuicStream> discard;
-                      {
-                          std::lock_guard lock(info_base_->mutex_);
-                          const auto fib = info_base_->client_fib_.find({ track, out.session_id });
-                          const bool created = opened != nullptr;
-                          if (fib == info_base_->client_fib_.end() || !created) {
-                              discard = std::move(opened);
-                              if (fib != info_base_->client_fib_.end()) {
-                                  bool ignored = false;
-                                  fib->second.ConsumeOpen(out.key, ignored);
-                              }
-                          } else {
-                              const auto [inserted_it, inserted] = fib->second.streams.try_emplace(out.key, opened);
-                              if (!inserted) {
-                                  discard = std::move(opened);
-                                  out.stream = inserted_it->second;
-                              } else {
-                                  out.close_after_send =
-                                    fib->second.ConsumeOpen(out.key, out.reset_after_send, &out.pending);
-                                  out.stream = inserted_it->second;
-                                  if (out.close_after_send) {
-                                      fib->second.streams.erase(inserted_it);
-                                  }
-                              }
-
-                              SPDLOG_LOGGER_TRACE(LOGGER,
-                                                  "Data object send, peer_session: {} egress SNS_ID: {} tfn_hash: {} "
-                                                  "streams: {} data len: {}",
-                                                  out.session->GetSessionId(),
-                                                  out.sns_id,
-                                                  track.fullname_hash,
-                                                  fib->second.streams.size(),
-                                                  out.data->size());
-                          }
-                      }
-                      if (discard) {
-                          out.session->CloseStream(discard, StreamClose::kReset);
-                      }
-                      if (out.stream == nullptr) {
+                      out.egress =
+                        OpenEgressStream(*out.session, priority, out.key, [&]() -> ForwardingBase::FibEntry* {
+                            const auto fib = info_base_->client_fib_.find({ track, out.session_id });
+                            if (fib == info_base_->client_fib_.end()) {
+                                return nullptr;
+                            }
+                            return &fib->second;
+                        });
+                      if (out.egress.stream == nullptr) {
                           // The open ran before this connection could allocate a stream, or the
                           // session was already closing. Retry on a later turn. If it is still
                           // closed, keep the subgroup until the fallback egress is installed.
@@ -1175,17 +1153,7 @@ namespace moq::fabric {
                       }
                   }
 
-                  out.session->SendData(priority, ttl, out.stream, eflags, out.data);
-                  for (auto& chunk : out.pending) {
-                      out.session->SendData(priority, ttl, out.stream, eflags, std::move(chunk));
-                  }
-                  if (out.close_after_send) {
-                      if (out.reset_after_send) {
-                          out.session->CloseStream(out.stream, StreamClose::kReset);
-                      } else {
-                          out.session->FinishStream(out.stream);
-                      }
-                  }
+                  WriteEgressStream(*out.session, priority, ttl, eflags, out.egress, std::move(out.data));
               });
         }
     }
