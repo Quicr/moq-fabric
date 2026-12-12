@@ -58,6 +58,9 @@ namespace moq::fabric {
         kTrackStatus,
         kTrackStatusOk,
         kRequestError,
+        kFetch,
+        kFetchOk,
+        kFetchCancel,
     };
 
     constexpr uint16_t kCommonHeadersSize = 7; ///< Size of the headers in bytes

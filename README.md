@@ -24,6 +24,7 @@ Methods the application calls:
 - `HasSubscribers` reports whether any peer still wants a track
 - `HashTrack` returns the full-name hash used by the calls above. Those calls also take the scope ID that `TrackName::scope_id` names.
 - `RequestTrackStatus` asks the relay that announced a track for its state. `AnswerTrackStatus` / `RejectRequest` answer such a request from a peer
+- `Fetch` / `CancelFetch` ask that relay for a range of objects. `AcceptFetch` / `SendFetchData` / `EndFetch` answer a fetch from a peer
 - `AddPeer` / `RemovePeer` / `RestartPeer` dial, drop, or reconnect a peer after startup
 - `SetPeerMetric` sets the cost advertised on one peering session when that cost is above `Config::node_metric` (default `100`)
 - `Peers` returns each accepted and dialed session, including smoothed RTT, metrics, subscribe and publish counts, and open streams

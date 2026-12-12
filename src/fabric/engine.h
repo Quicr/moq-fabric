@@ -19,6 +19,7 @@
 
 #include "forwarding_base.h"
 #include "messages/data_header.h"
+#include "messages/request.h"
 #include "peer_session.h"
 #include "quic_transport.h"
 
@@ -73,9 +74,27 @@ namespace moq::fabric {
         void AnswerTrackStatus(const PeerRequest& request, const TrackStatusOk& ok);
         void RejectRequest(const PeerRequest& request, const RequestError& error);
 
+        std::optional<std::uint64_t> Fetch(const TrackName& name, const FetchParams& params);
+        void CancelFetch(std::uint64_t request_id);
+        void AcceptFetch(const PeerRequest& request, const FetchOk& ok);
+        bool SendFetchData(const PeerRequest& request, std::shared_ptr<const std::vector<uint8_t>> data);
+        void EndFetch(const PeerRequest& request, bool reset);
+
         /// A request or response arrived, header included. It goes to the delegate here, or on unchanged
         /// toward its destination.
         void RoutedMessageReceived(MsgType type, std::span<const uint8_t> message);
+
+        /// Bytes of a fetch stream. They go to the delegate here, or on toward the requester.
+        void ForwardFetchData(PeerSessionId peer_session_id,
+                              bool is_new_stream,
+                              uint64_t stream_id,
+                              const DataHeader& data_header,
+                              std::shared_ptr<const std::vector<uint8_t>> data,
+                              uint64_t data_offset);
+        void CloseFetchStream(PeerSessionId peer_session_id,
+                              uint64_t stream_id,
+                              const DataHeader& data_header,
+                              StreamClose flag);
 
         bool HasSubscribers(TrackKey track) const;
 
@@ -125,6 +144,14 @@ namespace moq::fabric {
         bool TakeRequest(std::uint64_t request_id);
         /// Fail requests whose deadline passed or whose target left the node table.
         void ExpireRequests(std::chrono::steady_clock::time_point now);
+        void SendFetchCancel(NodeIdValueType target, std::uint64_t request_id);
+        /// Open a fetch stream toward its requester and write `first` on it. A failed open ends the fetch.
+        void OpenFetchStream(const PeerRequest& request,
+                             const std::shared_ptr<PeerSession>& session,
+                             uint8_t priority,
+                             std::shared_ptr<std::vector<uint8_t>> first);
+        /// End fetches that used this session, as the requester, the publisher, or a relay.
+        void PurgeFetches(PeerSessionId session_id);
         /// Drops subscribes for a source that left the node table and forwards the withdrawal.
         void ForwardWithdrawnSource(PeerSessionId from, NodeIdValueType source);
 
@@ -242,13 +269,71 @@ namespace moq::fabric {
             NodeIdValueType target{ 0 };
             std::chrono::steady_clock::time_point deadline;
 
-            bool Expired(std::chrono::steady_clock::time_point now) const { return now >= deadline; }
+            bool fetch{ false };
+            Encoding encoding{ Encoding::kMoqt18 };
+            bool answered{ false };
+            bool ended{ false };
+            bool reset{ false };
+            /// Ingress session and stream id of the fetch stream, once it starts.
+            std::optional<std::pair<PeerSessionId, std::uint64_t>> stream;
+            /// Callbacks for this request running now. ExpireRequests waits for them, so the error comes last.
+            /// Counted before any step that may erase the request.
+            std::uint32_t delivering{ 0 };
+
+            /// The deadline covers the answer, the start of a fetch stream, and the wait after a reset.
+            bool Expired(std::chrono::steady_clock::time_point now) const
+            {
+                return now >= deadline && (ended || !(answered && stream));
+            }
         };
 
-        /// Requests that this node sent and that are still waiting for an answer, by request id.
+        /// Requests that this node sent. A fetch stays until it has both its answer and its stream end.
         /// Touched only while info_base_->mutex_ is held.
         std::map<std::uint64_t, PendingRequest> requests_;
         std::uint64_t next_request_id_{ 1 };
+
+        /// A fetch stream that this node writes toward the requester, as the publisher or as a relay.
+        /// Its stream opens with the first bytes or the end.
+        struct FetchStream
+        {
+            uint8_t priority{ 0 };
+            /// Session and stream id that a relay copies from. Unset at the publisher.
+            std::optional<std::pair<PeerSessionId, std::uint64_t>> ingress;
+            bool started{ false };
+            bool ended{ false };
+            PeerSessionId egress_id{ 0 };
+            ForwardingBase::FibEntry entry{};
+        };
+
+        using FetchStreams = std::map<PeerRequest, FetchStream>;
+
+        /// By requester and request id. Touched only while info_base_->mutex_ is held.
+        FetchStreams fetch_streams_;
+
+        using SessionStream = std::pair<std::shared_ptr<PeerSession>, std::shared_ptr<QuicStream>>;
+
+        /// Caller holds info_base_->mutex_. Opens the stream or adds `bytes` to it, and returns the step to run
+        /// once the lock is released. Null when the bytes cannot go out.
+        std::function<void()> PushFetchStream(const PeerRequest& request,
+                                              FetchStream& stream,
+                                              uint8_t priority,
+                                              std::shared_ptr<std::vector<uint8_t>> bytes);
+        /// Drops the fetch, resets its stream and calls OnPeerFetchCancel at the publisher. False when it is gone.
+        bool CancelFetchStream(const PeerRequest& request);
+        /// Caller holds info_base_->mutex_. Ends the stream, after the open when one is pending, and returns
+        /// the stream to finish or reset once the lock is released.
+        SessionStream EndFetchStream(FetchStreams::iterator it, bool reset);
+        /// Caller holds info_base_->mutex_. Drops the fetch and returns its stream for the caller to reset.
+        SessionStream DropFetchStream(FetchStreams::iterator it);
+        /// Caller holds info_base_->mutex_. Records that a requested fetch's stream ended.
+        void EndRequestedStream(std::map<std::uint64_t, PendingRequest>::iterator it, bool reset);
+        /// Ends a callback that `delivering` counted.
+        void Delivered(std::uint64_t request_id);
+        /// Caller holds info_base_->mutex_. The fetch has its answer and its stream end. After a reset it
+        /// stays one more timeout, so a REQUEST_ERROR that follows on the control stream still arrives.
+        void SettleFetch(std::map<std::uint64_t, PendingRequest>::iterator it);
+        /// Caller holds info_base_->mutex_. Records a request to the publisher of `track` and returns its route.
+        std::optional<RequestRoute> AddRequest(const FullName& track, bool fetch);
 
         std::mutex mutex_;
         std::shared_ptr<ForwardingBase> info_base_;

@@ -137,6 +137,32 @@ namespace moq::fabric {
     {
         std::uint64_t node_id{ 0 };
         std::uint64_t request_id{ 0 };
+
+        friend constexpr bool operator==(const PeerRequest& lhs, const PeerRequest& rhs)
+        {
+            return lhs.node_id == rhs.node_id && lhs.request_id == rhs.request_id;
+        }
+        friend constexpr bool operator<(const PeerRequest& lhs, const PeerRequest& rhs)
+        {
+            return lhs.node_id < rhs.node_id || (lhs.node_id == rhs.node_id && lhs.request_id < rhs.request_id);
+        }
+    };
+
+    /// A range of objects to fetch. The library copies both ends without interpreting them.
+    struct FetchParams
+    {
+        uint8_t priority{ 0 };
+        GroupOrder group_order{ GroupOrder::kAscending };
+        Location start;
+        Location end;
+    };
+
+    /// The publisher's answer to a fetch.
+    struct FetchOk
+    {
+        GroupOrder group_order{ GroupOrder::kAscending };
+        bool end_of_track{ false };
+        Location end;
     };
 
     /// Answer to a track status request.
@@ -276,6 +302,49 @@ namespace moq::fabric {
             (void)scope_id;
             (void)track_hash;
             (void)stream_id;
+            (void)reset;
+        }
+
+        /**
+         * @brief A peer asked for objects of a track that this node announced, itself or through a namespace
+         *
+         * @details Answer with PeerManager::AcceptFetch and send the objects with SendFetchData and
+         *      EndFetch, in any order, or fail it with PeerManager::RejectRequest.
+         */
+        virtual void OnPeerFetch(const PeerRequest& request, const TrackName& name, const FetchParams& params)
+        {
+            (void)request;
+            (void)name;
+            (void)params;
+        }
+
+        /// The peer cancelled that fetch or is unreachable, or its stream did not open. Stop sending its objects.
+        virtual void OnPeerFetchCancel(const PeerRequest& request) { (void)request; }
+
+        /**
+         * @brief The publisher's answer to PeerManager::Fetch
+         *
+         * @details It can arrive before, between, or after the data callbacks. `encoding` is the MoQT
+         *      draft that the publisher announced.
+         */
+        virtual void OnPeerFetchOk(std::uint64_t request_id, const FetchOk& ok, Encoding encoding)
+        {
+            (void)request_id;
+            (void)ok;
+            (void)encoding;
+        }
+
+        /// Bytes of the fetch stream, in order. Chunks do not follow object boundaries.
+        virtual void OnPeerFetchData(std::uint64_t request_id, std::shared_ptr<const std::vector<uint8_t>> data)
+        {
+            (void)request_id;
+            (void)data;
+        }
+
+        /// The fetch stream ended. `reset` is true when it was reset or its session was lost.
+        virtual void OnPeerFetchEnd(std::uint64_t request_id, bool reset)
+        {
+            (void)request_id;
             (void)reset;
         }
 

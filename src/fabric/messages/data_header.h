@@ -29,6 +29,9 @@ namespace moq::fabric {
         uint8_t priority{ 1 }; ///< Stream only; Priority for new stream
         uint32_t ttl{ 2000 };  ///< Stream only; Time to live in millis for stream objects
 
+        NodeIdValueType requester_node_id{ 0 }; ///< Fetch only; Node that sent the fetch
+        std::uint64_t request_id{ 0 };          ///< Fetch only; Request id that the requester chose
+
         /**
          * @brief Encode data hader into bytes that can be written on the wire
          */

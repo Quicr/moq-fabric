@@ -203,6 +203,13 @@ namespace moq::fabric {
         /// Drop every announce learned from a peer. Announces this node published stay.
         void DropLearnedAnnounces(NodeIdValueType self);
 
+        /// A node that announced a track, or a namespace that covers it.
+        struct Publisher
+        {
+            NodeIdValueType node_id{ 0 };
+            Encoding encoding{ Encoding::kMoqt18 };
+        };
+
         /**
          * @brief Pick the node to send a request about `track` to
          *
@@ -210,7 +217,7 @@ namespace moq::fabric {
          *      covers it. Among equal matches, the lowest path cost wins. This node
          *      and nodes without a route are skipped.
          */
-        std::optional<NodeIdValueType> PublisherFor(const FullName& track);
+        std::optional<Publisher> PublisherFor(const FullName& track);
 
         /**
          * @brief Gets the best peer session for given node id
