@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "node_info.h"
+#include "fabric/byte_reader.h"
 #include "fabric/uintvar.h"
 
-#include <iterator>
+#include <cstring>
 
 namespace moq::fabric {
 
@@ -36,34 +37,28 @@ namespace moq::fabric {
 
     NodeInfo::NodeInfo(std::span<uint8_t const> serialized_data)
     {
-        auto it = serialized_data.begin();
+        ByteReader reader(serialized_data);
 
-        id = ValueOf<uint64_t>({ it, it + 8 });
-        it += 8;
+        id = reader.Read<uint64_t>();
+        type = static_cast<NodeType>(reader.Read<uint8_t>());
 
-        type = static_cast<NodeType>(*it++);
-
-        auto contact_uv_len = UintVar::Size(*it);
-        auto contact_len = uint64_t(UintVar({ it, it + contact_uv_len }));
-        it += contact_uv_len;
-        contact.assign(it, it + contact_len);
-        it += contact_len;
-
-        longitude = ValueOf<double>({ it, it + 8 });
-        it += 8;
-
-        latitude = ValueOf<double>({ it, it + 8 });
-        it += 8;
-
-        if (static_cast<std::size_t>(std::distance(it, serialized_data.end())) < sizeof(metric)) {
-            throw std::runtime_error("node info missing metric");
+        const auto contact_len = reader.ReadUintVar();
+        if (contact_len > reader.Remaining()) {
+            throw std::out_of_range("Node info contact exceeds serialized data");
         }
-        metric = ValueOf<uint64_t>({ it, it + static_cast<std::ptrdiff_t>(sizeof(metric)) });
-        it += static_cast<std::ptrdiff_t>(sizeof(metric));
+        const auto contact_bytes = reader.ReadBytes(static_cast<std::size_t>(contact_len));
+        contact.assign(contact_bytes.begin(), contact_bytes.end());
 
-        NodePathItem item;
-        for (; it < serialized_data.end(); it += sizeof(NodePathItem)) {
-            std::memcpy(&item, &*it, sizeof(NodePathItem));
+        longitude = reader.Read<double>();
+        latitude = reader.Read<double>();
+        metric = reader.Read<uint64_t>();
+
+        if (reader.Remaining() % sizeof(NodePathItem) != 0) {
+            throw std::out_of_range("Node info ends in a partial path item");
+        }
+        while (!reader.Empty()) {
+            NodePathItem item;
+            std::memcpy(&item, reader.ReadBytes(sizeof(NodePathItem)).data(), sizeof(NodePathItem));
             path.push_back(item);
         }
     }

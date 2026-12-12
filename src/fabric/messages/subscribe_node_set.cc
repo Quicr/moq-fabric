@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "subscribe_node_set.h"
+#include "fabric/byte_reader.h"
 
 namespace moq::fabric {
 
@@ -16,20 +17,19 @@ namespace moq::fabric {
 
     SubscribeNodeSet::SubscribeNodeSet(std::span<const uint8_t> serialized_data, bool withdraw)
     {
-        auto it = serialized_data.begin();
+        ByteReader reader(serialized_data);
 
-        id = ValueOf<uint32_t>({ it, it + 4 });
-        it += 4;
+        id = reader.Read<uint32_t>();
 
         if (not withdraw) {
-            priority = *it++;
+            priority = reader.Read<uint8_t>();
 
-            uint16_t num_nodes = ValueOf<uint16_t>({ it, it + 2 });
-            it += 2;
-
+            const auto num_nodes = reader.Read<uint16_t>();
+            if (reader.Remaining() < std::size_t{ num_nodes } * sizeof(NodeIdValueType)) {
+                throw std::out_of_range("Subscribe node set has fewer nodes than it counts");
+            }
             for (uint16_t i = 0; i < num_nodes; i++) {
-                nodes.emplace(ValueOf<NodeIdValueType>({ it, it + sizeof(NodeIdValueType) }));
-                it += sizeof(NodeIdValueType);
+                nodes.emplace(reader.Read<NodeIdValueType>());
             }
         }
     }

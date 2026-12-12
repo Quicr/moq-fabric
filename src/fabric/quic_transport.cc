@@ -365,7 +365,12 @@ namespace moq::fabric {
         if (self == nullptr || self->closing_) {
             return 0;
         }
-        return self->OnEvent(stream_id, bytes, length, event);
+        // An exception must not unwind through picoquic's C frames. A non-zero return reports an error.
+        try {
+            return self->OnEvent(stream_id, bytes, length, event);
+        } catch (...) {
+            return -1;
+        }
     }
 
     int QuicConnection::OnEvent(uint64_t stream_id, uint8_t* bytes, size_t length, picoquic_call_back_event_t event)
