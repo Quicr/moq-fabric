@@ -62,9 +62,11 @@ namespace moq::fabric {
 
     QuicConnection::QuicConnection(std::shared_ptr<QuicEndpoint> endpoint, picoquic_cnx_t* cnx, uint64_t id)
       : endpoint_(std::move(endpoint))
-      , cnx_(cnx)
+      , cnx_(std::in_place, cnx)
       , id_(id)
     {
+        // Dial and Adopt create connections on the endpoint's loop thread.
+        cnx_.BindToCurrentThread();
     }
 
     void QuicConnection::SetHandlers(Handlers handlers)
@@ -83,11 +85,12 @@ namespace moq::fabric {
         std::pair<std::string, uint16_t> result{ "", 0 };
         auto self = const_cast<QuicConnection*>(this);
         self->Run([this, &result] {
-            if (cnx_ == nullptr) {
+            auto* cnx = cnx_.Get();
+            if (cnx == nullptr) {
                 return;
             }
             struct sockaddr* addr = nullptr;
-            picoquic_get_peer_addr(cnx_, &addr);
+            picoquic_get_peer_addr(cnx, &addr);
             if (addr == nullptr) {
                 return;
             }
@@ -110,8 +113,8 @@ namespace moq::fabric {
         uint64_t rtt = 0;
         auto self = const_cast<QuicConnection*>(this);
         self->Run([this, &rtt] {
-            if (cnx_ != nullptr) {
-                rtt = picoquic_get_rtt(cnx_);
+            if (auto* cnx = cnx_.Get(); cnx != nullptr) {
+                rtt = picoquic_get_rtt(cnx);
             }
         });
         return rtt;
@@ -123,11 +126,12 @@ namespace moq::fabric {
         stream->bidirectional = true;
         stream->id = UINT64_MAX;
         Run([this, stream, priority] {
-            if (cnx_ == nullptr || closing_) {
+            auto* cnx = cnx_.Get();
+            if (cnx == nullptr || closing_) {
                 return;
             }
-            stream->id = picoquic_get_next_local_stream_id(cnx_, 0);
-            picoquic_set_stream_priority(cnx_, stream->id, priority);
+            stream->id = picoquic_get_next_local_stream_id(cnx, 0);
+            picoquic_set_stream_priority(cnx, stream->id, priority);
         });
         if (stream->id == UINT64_MAX) {
             return nullptr;
@@ -140,11 +144,12 @@ namespace moq::fabric {
         auto stream = std::make_shared<QuicStream>();
         stream->id = UINT64_MAX;
         Run([this, stream, priority] {
-            if (cnx_ == nullptr || closing_) {
+            auto* cnx = cnx_.Get();
+            if (cnx == nullptr || closing_) {
                 return;
             }
-            stream->id = picoquic_get_next_local_stream_id(cnx_, 1);
-            picoquic_set_stream_priority(cnx_, stream->id, priority);
+            stream->id = picoquic_get_next_local_stream_id(cnx, 1);
+            picoquic_set_stream_priority(cnx, stream->id, priority);
         });
         if (stream->id == UINT64_MAX) {
             return nullptr;
@@ -195,11 +200,11 @@ namespace moq::fabric {
         std::vector<uint8_t> bytes(data.begin(), data.end());
         auto self = shared_from_this();
         Dispatch([self, stream_id, bytes = std::move(bytes), fin] {
-            if (self->cnx_ == nullptr || self->closing_) {
+            auto* cnx = self->cnx_.Get();
+            if (cnx == nullptr || self->closing_) {
                 return;
             }
-            picoquic_add_to_stream(
-              self->cnx_, stream_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), fin ? 1 : 0);
+            picoquic_add_to_stream(cnx, stream_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), fin ? 1 : 0);
         });
     }
 
@@ -208,10 +213,11 @@ namespace moq::fabric {
         std::vector<uint8_t> bytes(data.begin(), data.end());
         auto self = shared_from_this();
         Dispatch([self, bytes = std::move(bytes)] {
-            if (self->cnx_ == nullptr || self->closing_ || bytes.empty()) {
+            auto* cnx = self->cnx_.Get();
+            if (cnx == nullptr || self->closing_ || bytes.empty()) {
                 return;
             }
-            picoquic_queue_datagram_frame(self->cnx_, bytes.size(), bytes.data());
+            picoquic_queue_datagram_frame(cnx, bytes.size(), bytes.data());
         });
     }
 
@@ -219,8 +225,8 @@ namespace moq::fabric {
     {
         auto self = shared_from_this();
         Dispatch([self, stream_id] {
-            if (self->cnx_ != nullptr && !self->closing_) {
-                picoquic_reset_stream(self->cnx_, stream_id, 0);
+            if (auto* cnx = self->cnx_.Get(); cnx != nullptr && !self->closing_) {
+                picoquic_reset_stream(cnx, stream_id, 0);
             }
         });
     }
@@ -229,8 +235,8 @@ namespace moq::fabric {
     {
         auto self = shared_from_this();
         Dispatch([self, stream_id] {
-            if (self->cnx_ != nullptr && !self->closing_) {
-                picoquic_stop_sending(self->cnx_, stream_id, 0);
+            if (auto* cnx = self->cnx_.Get(); cnx != nullptr && !self->closing_) {
+                picoquic_stop_sending(cnx, stream_id, 0);
             }
         });
     }
@@ -238,8 +244,8 @@ namespace moq::fabric {
     void QuicConnection::Start()
     {
         Run([this] {
-            if (cnx_ != nullptr && !closing_) {
-                picoquic_start_client_cnx(cnx_);
+            if (auto* cnx = cnx_.Get(); cnx != nullptr && !closing_) {
+                picoquic_start_client_cnx(cnx);
             }
         });
     }
@@ -276,13 +282,18 @@ namespace moq::fabric {
         }
         endpoint_->AfterNextSend([flush, signal] {
             auto self = flush->self;
-            if (!self || !self->endpoint_ || self->cnx_ == nullptr) {
+            if (!self || !self->endpoint_) {
+                signal(flush);
+                return;
+            }
+            auto& cnx = self->cnx_.Get();
+            if (cnx == nullptr) {
                 signal(flush);
                 return;
             }
             // picoquic can delete a server connection on the turn after it disconnects.
             if (flush->extra) {
-                self->cnx_ = nullptr;
+                cnx = nullptr;
                 signal(flush);
                 return;
             }
@@ -290,7 +301,7 @@ namespace moq::fabric {
             // turn's send already sampled, so that send skips the datagram and leaves
             // the connection disconnecting. Windows timers make that gap visible.
             // Wait for a later turn, whose clock is past the wake time.
-            if (CloseDatagramPending(picoquic_get_cnx_state(self->cnx_))) {
+            if (CloseDatagramPending(picoquic_get_cnx_state(cnx))) {
                 self->endpoint_->Post([] {});
                 self->WatchCloseSend(flush);
                 return;
@@ -316,15 +327,16 @@ namespace moq::fabric {
         bool armed = false;
 
         Run([this, flush, inline_close, &armed] {
-            if (cnx_ == nullptr || closing_) {
+            auto& cnx = cnx_.Get();
+            if (cnx == nullptr || closing_) {
                 return;
             }
             closing_ = true;
-            picoquic_set_callback(cnx_, nullptr, nullptr);
-            picoquic_close(cnx_, 0);
+            picoquic_set_callback(cnx, nullptr, nullptr);
+            picoquic_close(cnx, 0);
             // Waiting here deadlocks: this thread is the one that would run after_send.
             if (inline_close) {
-                cnx_ = nullptr;
+                cnx = nullptr;
                 return;
             }
             armed = true;
@@ -338,7 +350,7 @@ namespace moq::fabric {
               flush->cv.wait_for(lock, std::chrono::milliseconds(200), [&] { return flush->done; });
             if (!sent) {
                 lock.unlock();
-                Run([this] { cnx_ = nullptr; });
+                Run([this] { cnx_.Get() = nullptr; });
             }
         }
         endpoint_->Release(id_);
@@ -421,10 +433,10 @@ namespace moq::fabric {
                     // picoquic reports application close while the connection is still
                     // in the context, then reports close again when it deletes it.
                     uint64_t peer_error = 0;
-                    if (cnx_ != nullptr) {
-                        peer_error = picoquic_get_remote_error(cnx_);
-                        picoquic_set_callback(cnx_, nullptr, nullptr);
-                        cnx_ = nullptr;
+                    if (auto& cnx = cnx_.Get(); cnx != nullptr) {
+                        peer_error = picoquic_get_remote_error(cnx);
+                        picoquic_set_callback(cnx, nullptr, nullptr);
+                        cnx = nullptr;
                     }
                     auto self = shared_from_this();
                     if (handlers.on_closed) {
@@ -545,7 +557,8 @@ namespace moq::fabric {
         for (auto& [id, connection] : connections_) {
             (void)id;
             if (connection) {
-                connection->cnx_ = nullptr;
+                // The loop thread has been joined above.
+                connection->cnx_.Unchecked() = nullptr;
                 connection->closing_ = true;
             }
         }
@@ -646,7 +659,7 @@ namespace moq::fabric {
             std::lock_guard lock(connections_mutex_);
             for (const auto& [id, existing] : connections_) {
                 (void)id;
-                if (existing && existing->cnx_ == cnx) {
+                if (existing && existing->cnx_.Get() == cnx) {
                     return nullptr;
                 }
             }
