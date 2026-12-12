@@ -230,6 +230,14 @@ namespace moq::fabric {
 
         std::shared_ptr<QuicEndpoint> server_endpoint_;
         std::thread check_thr_;
+        /// What the sequence file holds.
+        std::vector<SavedSubscribeSequence> saved_sequences_;
+        /// Numbers sequence snapshots in the order taken. Touched only while info_base_->mutex_ is held.
+        std::uint64_t sequence_snapshots_{ 0 };
+        /// The snapshot that saved_sequences_ came from.
+        std::uint64_t saved_snapshot_{ 0 };
+        /// Serializes sequence saves across the file write. Take it after the forwarding lock, not before.
+        std::mutex save_mutex_;
     };
 
 } // namespace moq::fabric

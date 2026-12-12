@@ -1988,6 +1988,7 @@ namespace moq::fabric {
             for (const auto& row : rows) {
                 info_base_->SeedSequence(row.track, node_info_.id, row.seq, row.epoch);
             }
+            saved_sequences_ = rows;
         } catch (const std::exception&) {
             // A missing or unreadable sequence file starts the counter at zero.
         }
@@ -2000,13 +2001,26 @@ namespace moq::fabric {
         }
 
         try {
-            const auto path = SubscribeSequencePath(config_);
-            const auto rows = info_base_->SequencesFor(node_info_.id);
-            std::error_code ec;
-            if (rows.empty() && !std::filesystem::exists(path, ec)) {
+            // Snapshot before save_mutex_. A delegate callback can call this with the forwarding lock held.
+            std::vector<SavedSubscribeSequence> rows;
+            std::uint64_t snapshot = 0;
+            {
+                std::lock_guard ib_lock(info_base_->mutex_);
+                rows = info_base_->SequencesFor(node_info_.id);
+                snapshot = ++sequence_snapshots_;
+            }
+
+            // Callers run on application threads and the check thread.
+            std::lock_guard lock(save_mutex_);
+            // An older snapshot does not replace a newer file.
+            if (snapshot < saved_snapshot_) {
                 return;
             }
-            SaveSubscribeSequenceFile(path, rows);
+            if (rows != saved_sequences_ && !SaveSubscribeSequenceFile(SubscribeSequencePath(config_), rows)) {
+                return;
+            }
+            saved_sequences_ = std::move(rows);
+            saved_snapshot_ = snapshot;
         } catch (const std::exception&) {
             // The in-memory sequence still works for this process.
         }
