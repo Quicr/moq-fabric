@@ -2004,7 +2004,9 @@ namespace moq::fabric {
         auto start = std::chrono::system_clock::now();
 
         while (not stop_) {
-            info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
+            const auto now = std::chrono::steady_clock::now();
+            info_base_->ExpireSubscribeSequences(now);
+            ExpireRequests(now);
             SaveSubscribeSequences();
 
             auto check = std::chrono::system_clock::now();

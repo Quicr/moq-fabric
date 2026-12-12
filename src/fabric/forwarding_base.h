@@ -204,6 +204,15 @@ namespace moq::fabric {
         void DropLearnedAnnounces(NodeIdValueType self);
 
         /**
+         * @brief Pick the node to send a request about `track` to
+         *
+         * @details An announce of the track itself comes first, then the longest namespace announce that
+         *      covers it. Among equal matches, the lowest path cost wins. This node
+         *      and nodes without a route are skipped.
+         */
+        std::optional<NodeIdValueType> PublisherFor(const FullName& track);
+
+        /**
          * @brief Gets the best peer session for given node id
          */
         std::weak_ptr<PeerSession> GetBestPeerSession(NodeIdValueType node_id);

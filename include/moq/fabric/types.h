@@ -118,6 +118,46 @@ namespace moq::fabric {
         std::optional<uint64_t> new_group_request_id;
     };
 
+    /// Position of one object in a track.
+    struct Location
+    {
+        std::uint64_t group{ 0 };
+        std::uint64_t object{ 0 };
+    };
+
+    /// Order of groups in a response. The values are the MoQT ones.
+    enum class GroupOrder : uint8_t
+    {
+        kAscending = 1,
+        kDescending = 2,
+    };
+
+    /// A request that a peer sent to this node, named by the requesting node and its request id.
+    struct PeerRequest
+    {
+        std::uint64_t node_id{ 0 };
+        std::uint64_t request_id{ 0 };
+    };
+
+    /// Answer to a track status request.
+    struct TrackStatusOk
+    {
+        GroupOrder group_order{ GroupOrder::kAscending };
+        /// Unset when the track does not have objects yet.
+        std::optional<Location> largest;
+    };
+
+    /// A failed request. `code` is a MoQT REQUEST_ERROR code.
+    struct RequestError
+    {
+        std::uint32_t code{ 0 };
+        std::string reason;
+    };
+
+    /// REQUEST_ERROR codes that the library sends itself.
+    inline constexpr std::uint32_t kRequestInternalError = 0x0;
+    inline constexpr std::uint32_t kRequestTimeout = 0x2;
+
     /**
      * @brief Configuration for one peering node
      *
@@ -140,6 +180,10 @@ namespace moq::fabric {
 
         uint32_t object_ttl_ms{ 5000 };
         uint64_t check_interval_ms{ 5000 };
+
+        /// How long a request that this node sends waits for its answer.
+        uint32_t request_timeout_ms{ 5000 };
+
         uint32_t init_queue_size{ 5000 };
         bool debug{ false };
 
@@ -233,6 +277,28 @@ namespace moq::fabric {
             (void)track_hash;
             (void)stream_id;
             (void)reset;
+        }
+
+        /// A peer asked for the state of a track that this node announced, itself or through a namespace.
+        /// Answer with PeerManager::AnswerTrackStatus or PeerManager::RejectRequest.
+        virtual void OnPeerTrackStatus(const PeerRequest& request, const TrackName& name)
+        {
+            (void)request;
+            (void)name;
+        }
+
+        /// The answer to PeerManager::RequestTrackStatus.
+        virtual void OnPeerTrackStatusOk(std::uint64_t request_id, const TrackStatusOk& ok)
+        {
+            (void)request_id;
+            (void)ok;
+        }
+
+        /// A request that this node sent failed. This is the last callback for `request_id`.
+        virtual void OnPeerRequestError(std::uint64_t request_id, const RequestError& error)
+        {
+            (void)request_id;
+            (void)error;
         }
 
         /// An outbound or accepted peering session finished its handshake.

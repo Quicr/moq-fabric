@@ -18,6 +18,7 @@ The application API is [api.md](api.md). Integer fields below are big-endian exc
 - [Path selection](#path-selection)
 - [Subscriber node sets](#subscriber-node-sets)
 - [Objects](#objects)
+- [Requests](#requests)
 - [Messages](#messages)
   - [Common control header](#common-control-header)
   - [Connect](#connect)
@@ -26,6 +27,7 @@ The application API is [api.md](api.md). Integer fields below are big-endian exc
   - [Subscribe information](#subscribe-information)
   - [Announce information](#announce-information)
   - [Subscribe node set](#subscribe-node-set)
+  - [Requests and responses](#requests-and-responses)
   - [Data header](#data-header)
 
 ## Scope
@@ -43,6 +45,7 @@ These behaviors are outside the current library:
 - Opening peers on demand, probing reachability, or applying an administrative policy to an advertisement
 - Redirecting a client with a MoQ GOAWAY
 - Carrying a raw MoQ subscribe or a raw MoQ parameter block
+- Carrying parameters or track properties on a track status answer
 
 ## Transport
 
@@ -52,6 +55,7 @@ QUIC connections use the ALPN `moq-fabric-xx`. `xx` goes up by one with each cha
 | --- | --- |
 | `moq-fabric` | Releases through 0.1.4 |
 | `moq-fabric-01` | Adds the scope ID to `SUBSCRIBE_INFO`, `ANNOUNCE_INFO`, and the data headers |
+| `moq-fabric-02` | Adds `TRACK_STATUS`, `TRACK_STATUS_OK`, and `REQUEST_ERROR` |
 
 Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
 
@@ -224,6 +228,28 @@ On fan-out of a datagram or a new stream, the SNS id at byte offset 2 is replace
 
 A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. `session_id` is the ingress peering session, and the stream id is unique only there. `OnPeerStreamClosed` follows when that stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
+## Requests
+
+A request asks one node about a track, and that node answers it once. A track status request carries the scope and name of the track. Its answer carries the group order and, when the track has objects, the largest location.
+
+The requester picks the node to ask from its announcements:
+
+1. A node that announced the track itself.
+2. Otherwise, a node that announced the longest namespace that equals or prefixes the track's namespace.
+
+Among nodes that match equally, the lowest path cost wins, using the comparison in [Path selection](#path-selection). A node does not send a request to itself. When the requester does not know such a node, it does not send the request.
+
+Every request and response starts with a route: the destination node, the origin node, and the request id. A request goes from the requester to the publisher. The response comes back with the two node ids swapped.
+
+A relay delivers a message whose destination is its own node. It sends any other message unchanged on the session that path selection chose for the destination. Relays do not keep state for a request. When a relay does not have a route to the destination, it answers a request with `REQUEST_ERROR` code `0x0` and drops a response. The messages do not carry a hop limit.
+
+The requester fails a request that is still waiting for its answer:
+
+- With code `0x2` when the answer does not arrive within `Config::request_timeout_ms`
+- With code `0x0` when the destination leaves the node table
+
+Error codes are MoQT REQUEST_ERROR codes. The library sends only `0x0` and `0x2` itself. The publisher's application chooses any other code.
+
 ## Messages
 
 Control messages start with the common header. The length in that header is the number of bytes after it.
@@ -253,6 +279,9 @@ The version byte stays 1 and is not checked. The ALPN number marks each wire-bre
 | 9 | `ANNOUNCE_INFO_WD` |
 | 10 | `SUBSCRIBE_NODE_SET_ADV` |
 | 11 | `SUBSCRIBE_NODE_SET_WD` |
+| 12 | `TRACK_STATUS` |
+| 13 | `TRACK_STATUS_OK` |
+| 14 | `REQUEST_ERROR` |
 
 ### Connect
 
@@ -387,6 +416,51 @@ SUBSCRIBE_NODE_SET_WD {
 
 `node_id` values are the subscriber nodes that should receive the objects, not the relays to traverse. The set is ordered only by the numeric id, because the sender stores it as a set.
 
+### Requests and responses
+
+Every request and response body starts with `ROUTE`. See [Requests](#requests).
+
+```text
+ROUTE {
+    dest_node_id(8),
+    origin_node_id(8),
+    request_id(8),
+}
+```
+
+```text
+TRACK_STATUS {
+    COMMON_CONTROL_HEADER type = 12,
+
+    ROUTE,
+    scope_id(8),
+    NAME,
+}
+```
+
+```text
+TRACK_STATUS_OK {
+    COMMON_CONTROL_HEADER type = 13,
+
+    ROUTE,
+    group_order(1),            // 1 ascending, 2 descending
+    largest_present(1),        // 1 when the next two fields are present
+    [largest_group(8)],
+    [largest_object(8)],
+}
+```
+
+```text
+REQUEST_ERROR {
+    COMMON_CONTROL_HEADER type = 14,
+
+    ROUTE,
+    error_code(4),             // MoQT REQUEST_ERROR code
+    reason_len(2),
+    reason(reason_len),
+}
+```
+
 ### Data header
 
 A datagram and the start of a stream begin with `header_len`, which counts every byte of the fabric header, including itself. The payload starts at that offset. There is no separate payload length. A datagram ends at the QUIC datagram. A stream continues until the peer finishes or resets it.
@@ -429,7 +503,7 @@ Later objects on that stream are payload bytes only.
 sequenceDiagram
     participant A as Dialer
     participant B as Acceptor
-    A->>B: QUIC handshake, ALPN moq-fabric-01
+    A->>B: QUIC handshake, ALPN moq-fabric-02
     A->>B: Open bidirectional stream
     A->>B: CONNECT(mode=Both, node=A, path=[])
     B->>A: CONNECT_RESPONSE(code=0, node=B, path=[])

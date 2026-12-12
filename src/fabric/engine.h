@@ -5,12 +5,14 @@
 #include <moq/fabric/types.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -67,6 +69,14 @@ namespace moq::fabric {
         void UpdateSubscribe(const TrackName& name, const SubscribeParams& params);
         void Unsubscribe(TrackKey track);
 
+        std::optional<std::uint64_t> RequestTrackStatus(const TrackName& name);
+        void AnswerTrackStatus(const PeerRequest& request, const TrackStatusOk& ok);
+        void RejectRequest(const PeerRequest& request, const RequestError& error);
+
+        /// A request or response arrived, header included. It goes to the delegate here, or on unchanged
+        /// toward its destination.
+        void RoutedMessageReceived(MsgType type, std::span<const uint8_t> message);
+
         bool HasSubscribers(TrackKey track) const;
 
         void ForwardingBaseSyncPeer(PeerSession& peer_session);
@@ -108,6 +118,13 @@ namespace moq::fabric {
         void CheckThread(int interval_ms);
         void LoadSubscribeSequences();
         void SaveSubscribeSequences();
+
+        /// Send a request or response on the session selected for `dest`. False when `dest` is unreachable.
+        bool SendRouted(NodeIdValueType dest, std::vector<uint8_t> msg);
+        /// End a request that this node sent. False when it has already ended.
+        bool TakeRequest(std::uint64_t request_id);
+        /// Fail requests whose deadline passed or whose target left the node table.
+        void ExpireRequests(std::chrono::steady_clock::time_point now);
         /// Drops subscribes for a source that left the node table and forwards the withdrawal.
         void ForwardWithdrawnSource(PeerSessionId from, NodeIdValueType source);
 
@@ -219,6 +236,20 @@ namespace moq::fabric {
         /// New subgroups skipped because every egress was drained or the stream open failed.
         /// Touched only while info_base_->mutex_ is held.
         std::map<TrackKey, std::vector<HeldPublish>> held_publish_;
+
+        struct PendingRequest
+        {
+            NodeIdValueType target{ 0 };
+            std::chrono::steady_clock::time_point deadline;
+
+            bool Expired(std::chrono::steady_clock::time_point now) const { return now >= deadline; }
+        };
+
+        /// Requests that this node sent and that are still waiting for an answer, by request id.
+        /// Touched only while info_base_->mutex_ is held.
+        std::map<std::uint64_t, PendingRequest> requests_;
+        std::uint64_t next_request_id_{ 1 };
+
         std::mutex mutex_;
         std::shared_ptr<ForwardingBase> info_base_;
         std::atomic<Delegate*> delegate_{ nullptr };
