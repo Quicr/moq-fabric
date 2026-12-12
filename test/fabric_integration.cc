@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -386,6 +387,20 @@ namespace {
         /// Calls Peers() from inside OnPeerUp and OnPeerStreamClosed.
         void SnapshotFromCallback() { app_.snapshot_on_up = true; }
 
+        /// Calls RemovePeer(host, port) from inside the next OnPeerUp.
+        void RemoveFromNextPeerUp(const std::string& host, uint16_t port)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.remove_on_up = { host, port };
+        }
+
+        /// Result of the RemovePeer call made from OnPeerUp.
+        std::optional<PeerAdminResult> RemovedFromCallback()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.removed_on_up;
+        }
+
         int CallbackSnapshots()
         {
             std::lock_guard lock(app_.mu);
@@ -721,6 +736,8 @@ namespace {
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
             std::function<void(std::uint64_t)> on_data;
+            std::optional<std::pair<std::string, uint16_t>> remove_on_up;
+            std::optional<PeerAdminResult> removed_on_up;
 
             bool HasTrack(const TrackName& name) const
             {
@@ -744,6 +761,16 @@ namespace {
 
             void OnPeerUp(std::uint64_t) override
             {
+                std::optional<std::pair<std::string, uint16_t>> remove;
+                {
+                    std::lock_guard lock(mu);
+                    remove.swap(remove_on_up);
+                }
+                if (remove && peers != nullptr) {
+                    auto result = peers->RemovePeer(remove->first, remove->second);
+                    std::lock_guard lock(mu);
+                    removed_on_up = std::move(result);
+                }
                 if (snapshot_on_up && peers != nullptr) {
                     const auto snapshot = peers->Peers();
                     std::lock_guard lock(mu);
@@ -2108,4 +2135,108 @@ TEST_CASE("A relay survives a datagram shorter than its header length")
     // Peers() waits on the relay's packet thread. The raw dialer's answer does not.
     RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
     CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad input");
+}
+
+TEST_CASE("A delegate can remove a dialed peer from OnPeerUp")
+{
+    // OnPeerUp for a dialed peer runs on that dial's own packet thread.
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+    dialer.RemoveFromNextPeerUp("127.0.0.1", listener.port());
+
+    const auto added = dialer.Add("127.0.0.1", listener.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(dialer.WaitPeersUp(1, kWait), "OnPeerUp did not return from RemovePeer");
+
+    const auto removed = dialer.RemovedFromCallback();
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->ok, removed->message);
+    CHECK(dialer.node().Peers().empty());
+}
+
+TEST_CASE("Sending on a connection while another thread stops its endpoint is safe")
+{
+    // Each round dials a port without a listener, so the endpoint and its packet thread exist
+    // but the handshake does not complete. Senders post work while the test thread stops the
+    // endpoint. Work posted after the loop exits is not run, and it holds the connection.
+    const TestIdentity identity;
+    const auto port = EphemeralPort();
+    const std::vector<uint8_t> payload = Bytes("race");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+    int rounds = 0;
+    int kept_alive = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, {});
+        REQUIRE(connection);
+        connection->Start();
+
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> stop{ false };
+        std::vector<std::thread> senders;
+        for (int i = 0; i < 3; ++i) {
+            senders.emplace_back([&] {
+                ++ready;
+                while (!stop) {
+                    connection->SendDatagram(payload);
+                    connection->Post([] {});
+                }
+            });
+        }
+        while (ready < 3) {
+            std::this_thread::yield();
+        }
+        connection->StopEndpoint();
+        stop = true;
+        for (auto& sender : senders) {
+            sender.join();
+        }
+
+        std::weak_ptr<QuicConnection> weak = connection;
+        connection.reset();
+        if (!weak.expired()) {
+            ++kept_alive;
+        }
+        ++rounds;
+    }
+    INFO("rounds: " << rounds);
+    CHECK(kept_alive == 0);
+}
+
+TEST_CASE("A close that times out does not keep the connection alive after its endpoint stops")
+{
+    // The packet thread blocks after it runs the close, so the flush wait in Close() times out.
+    // StopEndpoint runs on another thread meanwhile, so the packet loop exits before the
+    // close-flush hook runs again.
+    const TestIdentity identity;
+    auto connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", EphemeralPort(), {});
+    REQUIRE(connection);
+    connection->Start();
+
+    std::atomic<bool> release_first{ false };
+    std::atomic<bool> release_second{ false };
+    auto block_until = [](std::atomic<bool>& flag) {
+        return [&flag] {
+            while (!flag) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+    };
+
+    connection->Post(block_until(release_first));
+    std::thread closer([&] { connection->Close(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    connection->Post(block_until(release_second));
+    release_first = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    std::thread stopper([&] { connection->StopEndpoint(); });
+    closer.join();
+    release_second = true;
+    stopper.join();
+
+    std::weak_ptr<QuicConnection> weak = connection;
+    connection.reset();
+    CHECK(weak.expired());
 }
