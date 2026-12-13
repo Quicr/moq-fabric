@@ -739,7 +739,7 @@ namespace moq::fabric {
         }
     }
 
-    std::optional<NodeIdValueType> ForwardingBase::PublisherFor(const FullName& track)
+    std::optional<ForwardingBase::Publisher> ForwardingBase::PublisherFor(const FullName& track)
     {
         std::lock_guard _(mutex_);
 
@@ -759,12 +759,12 @@ namespace moq::fabric {
             return RankPath(item->second.node_info, session);
         };
 
-        auto pick = [&](TrackKey key, uint8_t kind) -> std::optional<NodeIdValueType> {
+        auto pick = [&](TrackKey key, uint8_t kind) -> std::optional<Publisher> {
             const auto announced = announces_.find(key);
             if (announced == announces_.end()) {
                 return std::nullopt;
             }
-            std::optional<NodeIdValueType> chosen;
+            std::optional<Publisher> chosen;
             std::optional<PathRank> chosen_rank;
             for (const auto& [node_id, info] : announced->second) {
                 if (node_id == local_node_id_ || (info.details.kinds & kind) == 0) {
@@ -772,7 +772,7 @@ namespace moq::fabric {
                 }
                 const auto node_rank = rank(node_id);
                 if (node_rank && (!chosen_rank || *node_rank < *chosen_rank)) {
-                    chosen = node_id;
+                    chosen = Publisher{ node_id, info.details.encoding };
                     chosen_rank = node_rank;
                 }
             }

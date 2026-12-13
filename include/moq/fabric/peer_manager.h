@@ -134,8 +134,34 @@ namespace moq::fabric {
         /// Answer Delegate::OnPeerTrackStatus.
         void AnswerTrackStatus(const PeerRequest& request, const TrackStatusOk& ok);
 
-        /// Fail a request from a peer.
+        /// Fail a request from a peer. A fetch stream that is already open is reset.
         void RejectRequest(const PeerRequest& request, const RequestError& error);
+
+        /**
+         * @brief Ask the node that announced a track for a range of its objects
+         *
+         * @details The answer arrives as Delegate::OnPeerFetchOk, and the objects as OnPeerFetchData
+         *      followed by OnPeerFetchEnd. A failure arrives as OnPeerRequestError. Empty when the fabric
+         *      does not know a reachable node that announced the track or a namespace covering it.
+         */
+        std::optional<std::uint64_t> Fetch(const TrackName& name, const FetchParams& params);
+
+        /**
+         * @brief Stop a fetch that this node sent
+         *
+         * @details A callback for `request_id` that a peering thread has already started can still arrive
+         *      after this returns.
+         */
+        void CancelFetch(std::uint64_t request_id);
+
+        /// Send FETCH_OK for Delegate::OnPeerFetch. It can come before, between, or after the data.
+        void AcceptFetch(const PeerRequest& request, const FetchOk& ok);
+
+        /// Append bytes to the fetch stream. False once the fetch is cancelled or ended, or its requester is gone.
+        bool SendFetchData(const PeerRequest& request, std::shared_ptr<const std::vector<uint8_t>> data);
+
+        /// Finish the fetch stream, or reset it when `reset` is true.
+        void EndFetch(const PeerRequest& request, bool reset = false);
 
       private:
         struct Impl;

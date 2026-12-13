@@ -772,6 +772,9 @@ namespace moq::fabric {
                     case MsgType::kTrackStatus:
                     case MsgType::kTrackStatusOk:
                     case MsgType::kRequestError:
+                    case MsgType::kFetch:
+                    case MsgType::kFetchOk:
+                    case MsgType::kFetchCancel:
                         manager_.RoutedMessageReceived(
                           static_cast<MsgType>(type),
                           std::span{ controL_msg_buffer_.begin(), cursor_it + static_cast<std::ptrdiff_t>(data_len) });
@@ -815,9 +818,19 @@ namespace moq::fabric {
             auto& data_header = rx_stream_headers_[stream_id];
             data_header.Deserialize(*data);
 
+            if (data_header.type == DataType::kFetchNewStream) {
+                manager_.ForwardFetchData(GetSessionId(), true, stream_id, data_header, data, hdr_len);
+                return true;
+            }
+
             // Pipeline forward to other peers.
             manager_.ForwardPeerData(GetSessionId(), true, stream_id, data_header, data, hdr_len, eflags);
 
+            return true;
+        }
+
+        if (header_it->second.type == DataType::kFetchNewStream) {
+            manager_.ForwardFetchData(GetSessionId(), false, stream_id, header_it->second, data, 0);
             return true;
         }
 
@@ -993,7 +1006,11 @@ namespace moq::fabric {
                                 stream_id,
                                 static_cast<int>(flag),
                                 data_header.track_full_name_hash);
-            manager_.CloseStream(conn_id, data_header.sns_id, stream_id, data_header.Track(), flag);
+            if (data_header.type == DataType::kFetchNewStream) {
+                manager_.CloseFetchStream(conn_id, stream_id, data_header, flag);
+            } else {
+                manager_.CloseStream(conn_id, data_header.sns_id, stream_id, data_header.Track(), flag);
+            }
 
             rx_stream_headers_.erase(header_it);
 

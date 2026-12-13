@@ -53,6 +53,37 @@ namespace moq::fabric {
         std::vector<uint8_t> Serialize() const;
     };
 
+    /// FETCH
+    struct FetchRequest
+    {
+        RequestRoute route;
+        FullName track;
+        FetchParams params;
+
+        FetchRequest() = default;
+        explicit FetchRequest(std::span<const uint8_t> body);
+        std::vector<uint8_t> Serialize() const;
+    };
+
+    /// FETCH_OK
+    struct FetchOkResponse
+    {
+        RequestRoute route;
+        FetchOk ok;
+
+        FetchOkResponse() = default;
+        explicit FetchOkResponse(std::span<const uint8_t> body);
+        std::vector<uint8_t> Serialize() const;
+    };
+
+    /// FETCH_CANCEL. The route is the whole body.
+    struct FetchCancelRequest
+    {
+        RequestRoute route;
+
+        std::vector<uint8_t> Serialize() const;
+    };
+
     /// REQUEST_ERROR
     struct RequestErrorResponse
     {
