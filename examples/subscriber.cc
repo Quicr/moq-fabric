@@ -26,19 +26,20 @@ namespace {
 
         void OnPeerTrack(const moq::fabric::TrackName& name, moq::fabric::Encoding, bool withdrawn) override
         {
-            if (name.name != track_.name || name.name_space != track_.name_space) {
+            if (name.scope_id != track_.scope_id || name.name != track_.name || name.name_space != track_.name_space) {
                 return;
             }
             logger_->info(
               "track {} {}", withdrawn ? "withdrawn" : "announced", moq::fabric::examples::FormatTrack(name));
         }
 
-        void OnPeerData(std::uint64_t track_hash,
+        void OnPeerData(moq::fabric::ScopeId scope_id,
+                        std::uint64_t track_hash,
                         bool,
                         std::optional<std::uint64_t>,
                         std::shared_ptr<const std::vector<uint8_t>> data) override
         {
-            if (track_hash != track_hash_ || !data) {
+            if (scope_id != track_.scope_id || track_hash != track_hash_ || !data) {
                 return;
             }
             const std::string text(data->begin(), data->end());
@@ -67,7 +68,7 @@ main(int argc, char** argv)
 
         moq::fabric::examples::CheckCertificate(options.common.cert, options.common.key);
         auto logger = moq::fabric::examples::MakeLogger(options.common.node_id);
-        const auto track = moq::fabric::examples::MakeTrack(options.name_space, options.track);
+        const auto track = moq::fabric::examples::MakeTrack(options.name_space, options.track, options.scope_id);
         SubscriberApp app(logger, track);
 
         moq::fabric::PeerManager peers(moq::fabric::examples::MakeConfig(options.common, logger));

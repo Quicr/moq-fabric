@@ -34,6 +34,7 @@ namespace moq::fabric::examples {
         CommonOptions common;
         std::string name_space{ "demo" };
         std::string track{ "object" };
+        std::uint64_t scope_id{ 0 };
         int interval_ms{ 1000 };
         std::string payload{ "hello" };
     };
@@ -49,7 +50,7 @@ namespace moq::fabric::examples {
     std::shared_ptr<spdlog::logger> MakeLogger(const std::string& node_id);
     Config MakeConfig(const CommonOptions& options, const std::shared_ptr<spdlog::logger>& logger);
 
-    TrackName MakeTrack(const std::string& name_space, const std::string& track);
+    TrackName MakeTrack(const std::string& name_space, const std::string& track, std::uint64_t scope_id = 0);
     std::string FormatTrack(const TrackName& name);
 
     void WaitForInterrupt();

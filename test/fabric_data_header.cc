@@ -15,16 +15,19 @@ TEST_CASE("Serialize Data Header Datagram")
     data_hdr.type = DataType::kDatagram;
     data_hdr.sns_id = 0x1234;
     data_hdr.track_full_name_hash = 0xabcdef;
+    data_hdr.scope_id = ScopeId{ 0x1122334455667788 };
 
     auto net_data = data_hdr.Serialize();
 
-    CHECK_EQ(net_data.size(), 14);
+    CHECK_EQ(net_data.size(), 22);
+    CHECK_EQ(net_data[0], 22);
 
     DataHeader decoded(net_data);
 
     CHECK_EQ(data_hdr.type, decoded.type);
     CHECK_EQ(data_hdr.sns_id, decoded.sns_id);
     CHECK_EQ(data_hdr.track_full_name_hash, decoded.track_full_name_hash);
+    CHECK_EQ(data_hdr.scope_id, decoded.scope_id);
 }
 
 TEST_CASE("Serialize Data Header new stream")
@@ -35,16 +38,19 @@ TEST_CASE("Serialize Data Header new stream")
     data_header.priority = 100;
     data_header.ttl = 5000;
     data_header.track_full_name_hash = 0xabcdef;
+    data_header.scope_id = ScopeId{ 0x1122334455667788 };
 
     auto net_data = data_header.Serialize();
 
-    CHECK_EQ(net_data.size(), 19);
+    CHECK_EQ(net_data.size(), 27);
+    CHECK_EQ(net_data[0], 27);
 
     DataHeader decoded(net_data);
 
     CHECK_EQ(data_header.type, decoded.type);
     CHECK_EQ(data_header.sns_id, decoded.sns_id);
     CHECK_EQ(data_header.track_full_name_hash, decoded.track_full_name_hash);
+    CHECK_EQ(data_header.scope_id, decoded.scope_id);
     CHECK_EQ(data_header.priority, decoded.priority);
     CHECK_EQ(data_header.ttl, decoded.ttl);
 }

@@ -11,7 +11,7 @@ namespace moq::fabric {
         T Read(std::span<const uint8_t>::iterator& it, const std::span<const uint8_t>::iterator end)
         {
             if (static_cast<std::size_t>(end - it) < sizeof(T)) {
-                throw std::out_of_range("Subscribe info truncated");
+                throw std::out_of_range("Info message truncated");
             }
 
             const T value = ValueOf<T>({ it, it + static_cast<std::ptrdiff_t>(sizeof(T)) });
@@ -66,6 +66,7 @@ namespace moq::fabric {
         details.epoch = Read<uint16_t>(it, end);
         details.seq = Read<uint16_t>(it, end);
         track.source_node_id = Read<uint64_t>(it, end);
+        track.scope_id = ScopeId{ Read<uint64_t>(it, end) };
 
         details.track_hash.track_namespace_hash = Read<uint64_t>(it, end);
         details.track_hash.track_name_hash = Read<uint64_t>(it, end);
@@ -111,7 +112,7 @@ namespace moq::fabric {
     uint32_t SubscribeInfo::SizeBytes() const
     {
         return sizeof(details.epoch) + sizeof(details.seq) + sizeof(track.source_node_id) +
-               24 /* namespace, name, and full name hashes */
+               sizeof(track.scope_id.value) + 24 /* namespace, name, and full name hashes */
                + sizeof(details.priority) + sizeof(details.delivery_timeout) + sizeof(details.expires) +
                sizeof(details.forward) + 1 /* new group present */
                + (details.new_group_request_id.has_value() ? sizeof(uint64_t) : 0) + NameSize(track);
@@ -138,6 +139,7 @@ namespace moq::fabric {
         Append(data, details.epoch);
         Append(data, details.seq);
         Append(data, track.source_node_id);
+        Append(data, track.scope_id.value);
         Append(data, details.track_hash.track_namespace_hash);
         Append(data, details.track_hash.track_name_hash);
         Append(data, details.track_hash.track_fullname_hash);
@@ -157,45 +159,40 @@ namespace moq::fabric {
     AnnounceInfo::InfoBase(std::span<const uint8_t> serialized_data)
     {
         auto it = serialized_data.begin();
+        const auto end = serialized_data.end();
 
-        track.source_node_id = ValueOf<uint64_t>({ it, it + 8 });
-        it += 8;
+        track.source_node_id = Read<uint64_t>(it, end);
+        track.scope_id = ScopeId{ Read<uint64_t>(it, end) };
+        track.fullname_hash = Read<uint64_t>(it, end);
 
-        track.fullname_hash = ValueOf<uint64_t>({ it, it + 8 });
-        it += 8;
-
-        const uint8_t num_entries = *it;
-        ++it;
-
+        const auto num_entries = Read<uint8_t>(it, end);
         std::vector<std::span<const uint8_t>> entries;
         entries.reserve(num_entries);
 
-        for (int i = 0; i < num_entries; i++) {
-            const uint16_t len = ValueOf<uint16_t>({ it, it + 2 });
-            it += 2;
+        for (uint8_t i = 0; i < num_entries; ++i) {
+            const auto len = Read<uint16_t>(it, end);
+            if (static_cast<std::size_t>(end - it) < len) {
+                throw std::out_of_range("Announce namespace entry exceeds serialized data");
+            }
 
             entries.emplace_back(it, it + len);
             it += len;
         }
 
-        track.name_space = NameSpace(entries);
+        track.name_space = NameSpace(std::span<const std::span<const uint8_t>>{ entries });
 
-        const uint16_t name_size = ValueOf<uint16_t>({ it, it + 2 });
-        it += 2;
+        const auto name_size = Read<uint16_t>(it, end);
+        if (static_cast<std::size_t>(end - it) < name_size) {
+            throw std::out_of_range("Announce name exceeds serialized data");
+        }
 
-        if (name_size) {
+        if (name_size != 0) {
             track.name.assign(it, it + name_size);
             it += name_size;
         }
 
-        if (it == serialized_data.end()) {
-            throw std::invalid_argument("announce info missing flags");
-        }
-        details.flags = *it++;
-        if (it == serialized_data.end()) {
-            throw std::invalid_argument("announce info missing encoding");
-        }
-        const auto encoding = *it++;
+        details.flags = Read<uint8_t>(it, end);
+        const auto encoding = Read<uint8_t>(it, end);
         if (!IsEncoding(encoding)) {
             throw std::invalid_argument("announce info encoding is not a known MoQT draft");
         }
@@ -205,7 +202,8 @@ namespace moq::fabric {
     template<>
     uint32_t AnnounceInfo::SizeBytes() const
     {
-        return sizeof(track.source_node_id) + sizeof(track.fullname_hash) + NameSize(track) + 2;
+        return sizeof(track.source_node_id) + sizeof(track.scope_id.value) + sizeof(track.fullname_hash) +
+               NameSize(track) + 2;
     }
 
     template<>
@@ -220,6 +218,7 @@ namespace moq::fabric {
         }
 
         Append(data, track.source_node_id);
+        Append(data, track.scope_id.value);
         Append(data, track.fullname_hash);
         AppendName(data, track);
         data.push_back(details.flags);

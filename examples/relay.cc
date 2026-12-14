@@ -42,12 +42,14 @@ namespace {
               "track {} {}", withdrawn ? "withdrawn" : "announced", moq::fabric::examples::FormatTrack(name));
         }
 
-        void OnPeerNamespace(const std::vector<std::vector<uint8_t>>& name_space,
+        void OnPeerNamespace(moq::fabric::ScopeId scope_id,
+                             const std::vector<std::vector<uint8_t>>& name_space,
                              moq::fabric::Encoding,
                              bool withdrawn) override
         {
             moq::fabric::TrackName name;
             name.name_space = name_space;
+            name.scope_id = scope_id;
             logger_->info(
               "namespace {} {}", withdrawn ? "withdrawn" : "announced", moq::fabric::examples::FormatTrack(name));
         }
@@ -59,9 +61,12 @@ namespace {
             logger_->info("subscribe {} hash {}", moq::fabric::examples::FormatTrack(name), track_hash);
         }
 
-        void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain) override
+        void OnPeerUnsubscribe(moq::fabric::ScopeId scope_id,
+                               std::uint64_t track_hash,
+                               bool subscribers_remain) override
         {
-            logger_->info("unsubscribe hash {} subscribers_remain {}", track_hash, subscribers_remain);
+            logger_->info(
+              "unsubscribe scope {} hash {} subscribers_remain {}", scope_id.value, track_hash, subscribers_remain);
         }
 
       private:

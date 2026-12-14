@@ -23,6 +23,9 @@ namespace moq::fabric {
         NameSpace name_space;
         std::vector<uint8_t> name;
         uint64_t fullname_hash{ 0 };
+        ScopeId scope_id;
+
+        TrackKey Key() const { return { scope_id, fullname_hash }; }
     };
 
     /**

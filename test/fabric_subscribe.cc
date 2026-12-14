@@ -13,6 +13,7 @@ namespace {
 
         SubscribeInfo subscribe_info;
         subscribe_info.track.source_node_id = 0xff00aabbcc;
+        subscribe_info.track.scope_id = ScopeId{ 0x1122334455667788 };
 
         TrackHash track_hash;
         track_hash.track_name_hash = 0x9000;
@@ -50,6 +51,8 @@ namespace {
         CHECK_EQ(subscribe_info.details.epoch, decoded_si.details.epoch);
         CHECK_EQ(subscribe_info.details.seq, decoded_si.details.seq);
         CHECK_EQ(subscribe_info.track.source_node_id, decoded_si.track.source_node_id);
+        CHECK_EQ(subscribe_info.track.scope_id, decoded_si.track.scope_id);
+        CHECK(subscribe_info.track.Key() == decoded_si.track.Key());
         CHECK_EQ(subscribe_info.details.track_hash.track_namespace_hash,
                  decoded_si.details.track_hash.track_namespace_hash);
         CHECK_EQ(subscribe_info.details.track_hash.track_name_hash, decoded_si.details.track_hash.track_name_hash);

@@ -25,6 +25,11 @@
 
 namespace moq::fabric {
 
+    /// The number goes up by one with each wire-breaking change. It is not a release version.
+    constexpr char kAlpn[] = "moq-fabric-01";
+    /// The peer closes with the TLS alert no_application_protocol when its ALPN differs.
+    constexpr uint64_t kAlpnMismatch = PICOQUIC_TRANSPORT_CRYPTO_ERROR(120);
+
     enum class StreamClose : uint8_t
     {
         kFin = 0,
@@ -58,7 +63,7 @@ namespace moq::fabric {
         struct Handlers
         {
             std::function<void()> on_ready;
-            std::function<void()> on_closed;
+            std::function<void(uint64_t peer_error)> on_closed;
             std::function<void(uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin)> on_stream;
             std::function<void(std::vector<uint8_t> data)> on_datagram;
             std::function<void(uint64_t stream_id, StreamClose how)> on_stream_closed;
@@ -132,13 +137,15 @@ namespace moq::fabric {
         static std::shared_ptr<QuicEndpoint> Listen(const std::string& cert_file,
                                                     const std::string& key_file,
                                                     uint16_t port,
-                                                    AcceptFn on_accept);
+                                                    AcceptFn on_accept,
+                                                    const std::string& alpn = kAlpn);
 
         static std::shared_ptr<QuicConnection> Dial(const std::string& cert_file,
                                                     const std::string& key_file,
                                                     const std::string& host,
                                                     uint16_t port,
-                                                    QuicConnection::Handlers handlers);
+                                                    QuicConnection::Handlers handlers,
+                                                    const std::string& alpn = kAlpn);
 
         void Shutdown();
         ~QuicEndpoint();
@@ -148,7 +155,12 @@ namespace moq::fabric {
       private:
         friend class QuicConnection;
 
-        QuicEndpoint(std::string cert_file, std::string key_file, uint16_t port, bool server, AcceptFn on_accept);
+        QuicEndpoint(std::string cert_file,
+                     std::string key_file,
+                     uint16_t port,
+                     bool server,
+                     AcceptFn on_accept,
+                     const std::string& alpn);
 
         void StartThread();
         void Drain();

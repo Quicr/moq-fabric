@@ -72,11 +72,12 @@ namespace moq::fabric {
             return std::filesystem::temp_directory_path() / file;
         }
 
-        TrackName ToTrackName(const NameSpace& name_space, const std::vector<uint8_t>& name)
+        TrackName ToTrackName(const TrackIdentity& track)
         {
             TrackName out;
-            out.name = name;
-            for (const auto& entry : name_space.GetEntries()) {
+            out.name = track.name;
+            out.scope_id = track.scope_id;
+            for (const auto& entry : track.name_space.GetEntries()) {
                 out.name_space.emplace_back(entry.begin(), entry.end());
             }
             return out;
@@ -92,7 +93,7 @@ namespace moq::fabric {
 
         FullName ToFullName(const TrackName& name)
         {
-            return { ToNamespace(name.name_space), name.name };
+            return { ToNamespace(name.name_space), name.name, name.scope_id };
         }
 
         ForwardingBase::StreamKey SubgroupStreamKey(uint64_t group_id, uint64_t subgroup_id)
@@ -189,15 +190,13 @@ namespace moq::fabric {
                             node_info.contact);
     }
 
-    bool Engine::HasSubscribers(uint64_t track_fullname_hash) const
+    bool Engine::HasSubscribers(TrackKey track) const
     {
         std::lock_guard lock(info_base_->mutex_);
-        for (auto it = info_base_->client_fib_.lower_bound({ track_fullname_hash, 0 });
-             it != info_base_->client_fib_.end();
-             ++it) {
+        for (auto it = info_base_->client_fib_.lower_bound({ track, 0 }); it != info_base_->client_fib_.end(); ++it) {
             auto& [key, fib] = *it;
 
-            if (key.first != track_fullname_hash)
+            if (key.first != track)
                 break;
 
             return true;
@@ -299,10 +298,8 @@ namespace moq::fabric {
                       subscribe_info.track.source_node_id,
                       best_session->GetSessionId());
 
-                    if (auto [sns_id, is_new] =
-                          best_session->AddSubscribeSourceNode(subscribe_info.details.track_hash.track_fullname_hash,
-                                                               subscribe_info.track.source_node_id,
-                                                               priority);
+                    if (auto [sns_id, is_new] = best_session->AddSubscribeSourceNode(
+                          subscribe_info.track.Key(), subscribe_info.track.source_node_id, priority);
                         is_new) {
                         path_ready = true;
                         SPDLOG_LOGGER_INFO(
@@ -316,7 +313,7 @@ namespace moq::fabric {
 
                         // Key is the egress session. SendData uses that session, and withdraw removes it.
                         info_base_->client_fib_.try_emplace(
-                          { subscribe_info.details.track_hash.track_fullname_hash, best_session->GetSessionId() },
+                          { subscribe_info.track.Key(), best_session->GetSessionId() },
                           ForwardingBase::FibEntry{ update_ref, {}, sns_id, bp_it->second });
                     }
                 }
@@ -332,13 +329,13 @@ namespace moq::fabric {
                                         subscribe_info.details.new_group_request_id.has_value()
                                           ? static_cast<std::int64_t>(*subscribe_info.details.new_group_request_id)
                                           : std::int64_t{ -1 });
-                    delegate->OnPeerSubscribe(ToTrackName(subscribe_info.track.name_space, subscribe_info.track.name),
+                    delegate->OnPeerSubscribe(ToTrackName(subscribe_info.track),
                                               subscribe_info.details.track_hash.track_fullname_hash,
                                               ToParams(subscribe_info));
                 }
             }
         } else {
-            const auto track_hash = subscribe_info.details.track_hash.track_fullname_hash;
+            const auto track = subscribe_info.track.Key();
             const auto source_id = subscribe_info.track.source_node_id;
 
             // The SNS may sit on a session that is no longer nodes_best_. Drop the source everywhere
@@ -348,7 +345,7 @@ namespace moq::fabric {
                     return;
                 }
 
-                const auto [node_removed, sns_removed] = session->RemoveSubscribeSourceNode(track_hash, source_id);
+                const auto [node_removed, sns_removed] = session->RemoveSubscribeSourceNode(track, source_id);
                 if (!node_removed && !sns_removed) {
                     return;
                 }
@@ -360,11 +357,11 @@ namespace moq::fabric {
                 SPDLOG_LOGGER_INFO(LOGGER,
                                    "No subscribe nodes left via peer session {}, removed subscribe fullname: {}",
                                    session->GetSessionId(),
-                                   track_hash);
+                                   track.fullname_hash);
 
-                for (auto fib_it = info_base_->client_fib_.lower_bound({ track_hash, 0 });
+                for (auto fib_it = info_base_->client_fib_.lower_bound({ track, 0 });
                      fib_it != info_base_->client_fib_.end();) {
-                    if (fib_it->first.first != track_hash) {
+                    if (fib_it->first.first != track) {
                         break;
                     }
 
@@ -389,7 +386,7 @@ namespace moq::fabric {
             }
 
             bool remote_subscribers{ false };
-            if (const auto sub_it = info_base_->subscribes_.find(track_hash); sub_it != info_base_->subscribes_.end()) {
+            if (const auto sub_it = info_base_->subscribes_.find(track); sub_it != info_base_->subscribes_.end()) {
                 for (const auto& [id, _] : sub_it->second) {
                     if (id != node_info_.id) {
                         remote_subscribers = true;
@@ -399,23 +396,23 @@ namespace moq::fabric {
             }
 
             if (!remote_subscribers) {
-                held_publish_.erase(track_hash);
-                for (auto fib_it = info_base_->client_fib_.lower_bound({ track_hash, 0 });
+                held_publish_.erase(track);
+                for (auto fib_it = info_base_->client_fib_.lower_bound({ track, 0 });
                      fib_it != info_base_->client_fib_.end();) {
-                    if (fib_it->first.first != track_hash) {
+                    if (fib_it->first.first != track) {
                         break;
                     }
                     CloseFibStreams(fib_it->second);
                     fib_it = info_base_->client_fib_.erase(fib_it);
                 }
 
-                SPDLOG_LOGGER_INFO(LOGGER, "No peers left for subscribe fullname: {}", track_hash);
+                SPDLOG_LOGGER_INFO(LOGGER, "No peers left for subscribe fullname: {}", track.fullname_hash);
             }
 
             if (auto* delegate = LoadDelegate()) {
                 // A leftover fib is not a subscriber. The publisher stops when no remote node
                 // still wants the track.
-                delegate->OnPeerUnsubscribe(track_hash, remote_subscribers);
+                delegate->OnPeerUnsubscribe(track.scope_id, track.fullname_hash, remote_subscribers);
             }
         }
 
@@ -461,7 +458,7 @@ namespace moq::fabric {
             // A publisher has one encoding. The first announce keeps it. The session is
             // recorded either way, so a later withdraw from this path is not the last copy.
             std::lock_guard lock(info_base_->mutex_);
-            const auto stored = info_base_->announces_.find(announce_info.track.fullname_hash);
+            const auto stored = info_base_->announces_.find(announce_info.track.Key());
             if (stored != info_base_->announces_.end()) {
                 const auto source = stored->second.find(announce_info.track.source_node_id);
                 if (source != stored->second.end() &&
@@ -507,9 +504,9 @@ namespace moq::fabric {
         }
 
         if (auto* delegate = LoadDelegate()) {
-            const auto name = ToTrackName(announce_info.track.name_space, announce_info.track.name);
+            const auto name = ToTrackName(announce_info.track);
             if (announce_info.details.flags & 1) {
-                delegate->OnPeerNamespace(name.name_space, announce_info.details.encoding, withdraw);
+                delegate->OnPeerNamespace(name.scope_id, name.name_space, announce_info.details.encoding, withdraw);
             } else {
                 delegate->OnPeerTrack(name, announce_info.details.encoding, withdraw);
             }
@@ -683,7 +680,7 @@ namespace moq::fabric {
         struct Step
         {
             bool to_delegate{ false };
-            std::uint64_t track_hash{ 0 };
+            TrackKey track;
             std::shared_ptr<const std::vector<uint8_t>> client_data;
 
             std::shared_ptr<PeerSession> session;
@@ -720,7 +717,7 @@ namespace moq::fabric {
 
                     if (out_peer_sess_id == 0) { // self; Client manager is interested
                         // TODO(tievens): Consider maintaining a client specific si map to avoid second map lookup
-                        const auto sub_it = info_base_->subscribes_.find(data_header.track_full_name_hash);
+                        const auto sub_it = info_base_->subscribes_.find(data_header.Track());
                         if (sub_it == info_base_->subscribes_.end()) {
                             continue;
                         }
@@ -732,7 +729,7 @@ namespace moq::fabric {
 
                         Step step;
                         step.to_delegate = true;
-                        step.track_hash = si_it->second.details.track_hash.track_fullname_hash;
+                        step.track = si_it->second.track.Key();
                         step.client_data = data;
                         if (data_offset != 0) {
                             step.client_data =
@@ -794,7 +791,7 @@ namespace moq::fabric {
         }
 
         if (stash) {
-            if (auto peer_sess = GetPeerSession(peer_session_id)) {
+            if (auto peer_sess = FindPeerSession(peer_session_id)) {
                 peer_sess->StashPending(PeerSession::PendingData{
                   is_new_stream, stream_id, data_header, std::move(data), data_offset, eflags });
             }
@@ -808,13 +805,15 @@ namespace moq::fabric {
                     continue;
                 }
                 if (!eflags.reliable) {
-                    delegate->OnPeerData(step.track_hash, false, std::nullopt, step.client_data);
+                    delegate->OnPeerData(
+                      step.track.scope_id, step.track.fullname_hash, false, std::nullopt, step.client_data);
                     continue;
                 }
                 if (!is_new_stream) {
                     // An unrecorded stream was already closed to the delegate.
                     if (const auto local_stream_id = info_base_->LocalStreamId(peer_session_id, stream_id)) {
-                        delegate->OnPeerData(step.track_hash, false, local_stream_id, step.client_data);
+                        delegate->OnPeerData(
+                          step.track.scope_id, step.track.fullname_hash, false, local_stream_id, step.client_data);
                     }
                     continue;
                 }
@@ -823,9 +822,10 @@ namespace moq::fabric {
                 // report the close ahead of it. A session that disappears in that gap has already
                 // lost its forwarding entry, so close here.
                 const auto local_stream_id = info_base_->NextLocalStreamId();
-                delegate->OnPeerData(step.track_hash, true, local_stream_id, step.client_data);
-                if (!info_base_->NoteLocalStream(peer_session_id, stream_id, step.track_hash, local_stream_id)) {
-                    delegate->OnPeerStreamClosed(step.track_hash, local_stream_id, true);
+                delegate->OnPeerData(
+                  step.track.scope_id, step.track.fullname_hash, true, local_stream_id, step.client_data);
+                if (!info_base_->NoteLocalStream(peer_session_id, stream_id, step.track, local_stream_id)) {
+                    delegate->OnPeerStreamClosed(step.track.scope_id, step.track.fullname_hash, local_stream_id, true);
                 }
                 continue;
             }
@@ -887,35 +887,30 @@ namespace moq::fabric {
                         // Keep the original object so the next subscribe refresh sends it.
                         // A live egress retries on a later turn; this callback is already on the
                         // packet thread, so posting (not invoking) avoids running the retry inline.
-                        try {
-                            if (auto ingress = GetPeerSession(peer_session_id)) {
-                                ingress->StashPending(PeerSession::PendingData{
-                                  is_new_stream, stream_id, data_header, data, data_offset, eflags });
-                                if (open_attempts < 2) {
-                                    const auto sns_id = data_header.sns_id;
-                                    const auto next = open_attempts + 1;
-                                    step.session->Defer([this, peer_session_id, sns_id, next] {
-                                        std::shared_ptr<PeerSession> ingress_again;
-                                        try {
-                                            ingress_again = GetPeerSession(peer_session_id);
-                                        } catch (const std::invalid_argument&) {
-                                            return;
-                                        }
-                                        auto pending = ingress_again->TakePending(sns_id);
-                                        for (auto& item : pending) {
-                                            ForwardPeerData(peer_session_id,
-                                                            item.is_new_stream,
-                                                            item.stream_id,
-                                                            item.header,
-                                                            item.data,
-                                                            item.data_offset,
-                                                            item.flags,
-                                                            next);
-                                        }
-                                    });
-                                }
+                        if (auto ingress = FindPeerSession(peer_session_id)) {
+                            ingress->StashPending(PeerSession::PendingData{
+                              is_new_stream, stream_id, data_header, data, data_offset, eflags });
+                            if (open_attempts < 2) {
+                                const auto sns_id = data_header.sns_id;
+                                const auto next = open_attempts + 1;
+                                step.session->Defer([this, peer_session_id, sns_id, next] {
+                                    const auto ingress_again = FindPeerSession(peer_session_id);
+                                    if (!ingress_again) {
+                                        return;
+                                    }
+                                    auto pending = ingress_again->TakePending(sns_id);
+                                    for (auto& item : pending) {
+                                        ForwardPeerData(peer_session_id,
+                                                        item.is_new_stream,
+                                                        item.stream_id,
+                                                        item.header,
+                                                        item.data,
+                                                        item.data_offset,
+                                                        item.flags,
+                                                        next);
+                                    }
+                                });
                             }
-                        } catch (const std::invalid_argument&) {
                         }
                         return;
                     }
@@ -940,21 +935,19 @@ namespace moq::fabric {
 
     std::set<NodeIdValueType> Engine::GetOriginNodeId(FullName full_name)
     {
-        return info_base_->GetAnnounceIds(full_name.name_space, full_name.name, false);
+        return info_base_->GetAnnounceIds(full_name.scope_id, full_name.name_space, full_name.name, false);
     }
 
-    void Engine::EndSubgroup(std::uint64_t track_full_name_hash, uint64_t group_id, uint64_t subgroup_id, bool reset)
+    void Engine::EndSubgroup(TrackKey track, uint64_t group_id, uint64_t subgroup_id, bool reset)
     {
         std::lock_guard lock(info_base_->mutex_);
         const auto key = SubgroupStreamKey(group_id, subgroup_id);
-        std::vector<std::pair<std::uint64_t, PeerSessionId>> finished_drains;
+        std::vector<std::pair<TrackKey, PeerSessionId>> finished_drains;
 
-        for (auto it = info_base_->client_fib_.lower_bound({ track_full_name_hash, 0 });
-             it != info_base_->client_fib_.end();
-             ++it) {
+        for (auto it = info_base_->client_fib_.lower_bound({ track, 0 }); it != info_base_->client_fib_.end(); ++it) {
             auto& fib_entry = it->second;
 
-            if (it->first.first != track_full_name_hash)
+            if (it->first.first != track)
                 break;
 
             if (const auto peer_sess = fib_entry.peer_session.lock()) {
@@ -988,7 +981,7 @@ namespace moq::fabric {
         }
     }
 
-    void Engine::SendData(std::uint64_t track_full_name_hash,
+    void Engine::SendData(TrackKey track,
                           uint8_t priority,
                           uint32_t ttl,
                           DataType type,
@@ -1022,7 +1015,8 @@ namespace moq::fabric {
             data_header.type = type;
             data_header.priority = priority;
             data_header.ttl = ttl;
-            data_header.track_full_name_hash = track_full_name_hash;
+            data_header.track_full_name_hash = track.fullname_hash;
+            data_header.scope_id = track.scope_id;
 
             auto net_data = std::make_shared<std::vector<uint8_t>>(data_header.Serialize());
             net_data->insert(net_data->end(), data->begin(), data->end());
@@ -1046,12 +1040,11 @@ namespace moq::fabric {
             bool saw_blocked{ false };
             const bool fresh = type == DataType::kDatagram || type == DataType::kNewStream;
 
-            for (auto it = info_base_->client_fib_.lower_bound({ track_full_name_hash, 0 });
-                 it != info_base_->client_fib_.end();
+            for (auto it = info_base_->client_fib_.lower_bound({ track, 0 }); it != info_base_->client_fib_.end();
                  ++it) {
                 auto& fib_entry = it->second;
 
-                if (it->first.first != track_full_name_hash)
+                if (it->first.first != track)
                     break;
 
                 const auto peer_sess = fib_entry.peer_session.lock();
@@ -1071,7 +1064,7 @@ namespace moq::fabric {
                                     "Data object send, peer_session: {} egress SNS_ID: {} tfn_hash: {}",
                                     peer_sess->GetSessionId(),
                                     fib_entry.out_sns_id,
-                                    track_full_name_hash);
+                                    track.fullname_hash);
 
                 Outgoing out;
                 out.session = peer_sess;
@@ -1110,9 +1103,8 @@ namespace moq::fabric {
             }
 
             if (!queued && fresh &&
-                (saw_blocked || info_base_->subscribes_.find(track_full_name_hash) != info_base_->subscribes_.end())) {
-                HoldPublish(track_full_name_hash,
-                            HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
+                (saw_blocked || info_base_->subscribes_.find(track) != info_base_->subscribes_.end())) {
+                HoldPublish(track, HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
             }
         }
 
@@ -1123,7 +1115,7 @@ namespace moq::fabric {
             }
             session->OnConnectionThread(
               [this,
-               track_full_name_hash,
+               track,
                priority,
                ttl,
                type,
@@ -1138,7 +1130,7 @@ namespace moq::fabric {
                       std::shared_ptr<QuicStream> discard;
                       {
                           std::lock_guard lock(info_base_->mutex_);
-                          const auto fib = info_base_->client_fib_.find({ track_full_name_hash, out.session_id });
+                          const auto fib = info_base_->client_fib_.find({ track, out.session_id });
                           const bool created = opened != nullptr;
                           if (fib == info_base_->client_fib_.end() || !created) {
                               discard = std::move(opened);
@@ -1165,7 +1157,7 @@ namespace moq::fabric {
                                                   "streams: {} data len: {}",
                                                   out.session->GetSessionId(),
                                                   out.sns_id,
-                                                  track_full_name_hash,
+                                                  track.fullname_hash,
                                                   fib->second.streams.size(),
                                                   out.data->size());
                           }
@@ -1179,28 +1171,13 @@ namespace moq::fabric {
                           // closed, keep the subgroup until the fallback egress is installed.
                           if (open_attempts < 2) {
                               const auto next = open_attempts + 1;
-                              out.session->Defer([this,
-                                                  track_full_name_hash,
-                                                  priority,
-                                                  ttl,
-                                                  type,
-                                                  group_id,
-                                                  subgroup_id,
-                                                  data,
-                                                  next] {
-                                  SendData(track_full_name_hash,
-                                           priority,
-                                           ttl,
-                                           type,
-                                           group_id,
-                                           subgroup_id,
-                                           data,
-                                           next);
-                              });
+                              out.session->Defer(
+                                [this, track, priority, ttl, type, group_id, subgroup_id, data, next] {
+                                    SendData(track, priority, ttl, type, group_id, subgroup_id, data, next);
+                                });
                           } else {
                               std::lock_guard lock(info_base_->mutex_);
-                              HoldPublish(track_full_name_hash,
-                                          HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
+                              HoldPublish(track, HeldPublish{ priority, ttl, type, group_id, subgroup_id, data });
                           }
                           return;
                       }
@@ -1221,9 +1198,9 @@ namespace moq::fabric {
         }
     }
 
-    void Engine::Unsubscribe(uint64_t track_fullname_hash)
+    void Engine::Unsubscribe(TrackKey track)
     {
-        if (auto si = info_base_->GetSubscribe(track_fullname_hash, node_info_.id)) {
+        if (auto si = info_base_->GetSubscribe(track, node_info_.id)) {
             const auto seq_before = si->details.seq;
             for (const auto& sess : client_peer_sessions_) {
                 SPDLOG_LOGGER_DEBUG(LOGGER,
@@ -1256,7 +1233,8 @@ namespace moq::fabric {
         const auto track_full_name = ToFullName(track_name);
         const auto th = TrackHash(track_full_name);
 
-        if (auto si = info_base_->GetSubscribe(th.track_fullname_hash, node_info_.id)) {
+        if (auto si =
+              info_base_->GetSubscribe(TrackKey{ track_full_name.scope_id, th.track_fullname_hash }, node_info_.id)) {
             ApplySubscribeAttributes(*si, params);
 
             const auto seq_before = si->details.seq;
@@ -1301,13 +1279,14 @@ namespace moq::fabric {
 
         si.details.track_hash = TrackHash(track_full_name);
         si.track.fullname_hash = si.details.track_hash.track_fullname_hash;
+        si.track.scope_id = track_full_name.scope_id;
         si.track.name_space = track_full_name.name_space;
         si.track.name = track_full_name.name;
         si.track.source_node_id = node_info_.id;
-        if (const auto previous = info_base_->StoredSequence(si.details.track_hash.track_fullname_hash, node_info_.id)) {
+        if (const auto previous = info_base_->StoredSequence(si.track.Key(), node_info_.id)) {
             si.details.seq = *previous;
         }
-        if (const auto epoch = info_base_->StoredEpoch(si.details.track_hash.track_fullname_hash, node_info_.id)) {
+        if (const auto epoch = info_base_->StoredEpoch(si.track.Key(), node_info_.id)) {
             si.details.epoch = *epoch;
         }
         ApplySubscribeAttributes(si, params);
@@ -1348,9 +1327,9 @@ namespace moq::fabric {
 
         auto th = TrackHash(track_full_name);
         ai.track.fullname_hash = th.track_fullname_hash;
+        ai.track.scope_id = track_full_name.scope_id;
 
-        if (const auto stored = info_base_->announces_.find(th.track_fullname_hash);
-            stored != info_base_->announces_.end()) {
+        if (const auto stored = info_base_->announces_.find(ai.track.Key()); stored != info_base_->announces_.end()) {
             if (const auto source = stored->second.find(node_info_.id); source != stored->second.end()) {
                 if (!withdraw && source->second.details.encoding != encoding) {
                     SPDLOG_LOGGER_WARN(LOGGER,
@@ -1374,8 +1353,8 @@ namespace moq::fabric {
             if (!publish_namespace) {
                 // The publisher is gone. Finish egress streams now. Waiting for the subscriber
                 // to withdraw leaves them in the forwarding table, so active_streams never drops.
-                for (auto it = info_base_->client_fib_.lower_bound({ th.track_fullname_hash, 0 });
-                     it != info_base_->client_fib_.end() && it->first.first == th.track_fullname_hash;
+                for (auto it = info_base_->client_fib_.lower_bound({ ai.track.Key(), 0 });
+                     it != info_base_->client_fib_.end() && it->first.first == ai.track.Key();
                      ++it) {
                     CloseFibStreams(it->second);
                 }
@@ -1424,7 +1403,8 @@ namespace moq::fabric {
                         continue;
                     const auto& sub_info = si_it.second;
 
-                    if (track_full_name.name_space.HasSamePrefix(sub_info.track.name_space)) {
+                    if (sub_info.track.scope_id == ai.track.scope_id &&
+                        track_full_name.name_space.HasSamePrefix(sub_info.track.name_space)) {
 
                         if (sub_info.track.source_node_id == node_info_.id)
                             continue;
@@ -1439,10 +1419,8 @@ namespace moq::fabric {
                                                 sub_info.track.source_node_id,
                                                 peer_session->GetSessionId());
 
-                            if (auto [sns_id, is_new] =
-                                  peer_session->AddSubscribeSourceNode(sub_info.details.track_hash.track_fullname_hash,
-                                                                       sub_info.track.source_node_id,
-                                                                       sub_info.details.priority);
+                            if (auto [sns_id, is_new] = peer_session->AddSubscribeSourceNode(
+                                  sub_info.track.Key(), sub_info.track.source_node_id, sub_info.details.priority);
                                 is_new) {
                                 SPDLOG_LOGGER_INFO(
                                   LOGGER,
@@ -1454,7 +1432,7 @@ namespace moq::fabric {
                                   sns_id);
 
                                 if (auto [_, is_new] = info_base_->client_fib_.try_emplace(
-                                      { sub_info.details.track_hash.track_fullname_hash, peer_session->GetSessionId() },
+                                      { sub_info.track.Key(), peer_session->GetSessionId() },
                                       ForwardingBase::FibEntry{ update_ref, {}, sns_id, bp_it->second });
                                     is_new) {
                                     SPDLOG_LOGGER_INFO(LOGGER,
@@ -1474,7 +1452,7 @@ namespace moq::fabric {
                     SPDLOG_LOGGER_INFO(LOGGER,
                                        "Notifying delegate of subscribe fullname: {}",
                                        sub_info.details.track_hash.track_fullname_hash);
-                    delegate->OnPeerSubscribe(ToTrackName(sub_info.track.name_space, sub_info.track.name),
+                    delegate->OnPeerSubscribe(ToTrackName(sub_info.track),
                                               sub_info.details.track_hash.track_fullname_hash,
                                               ToParams(sub_info));
                 }
@@ -1580,23 +1558,15 @@ namespace moq::fabric {
         std::unique_lock ib_lock(info_base_->mutex_);
 
         if (withdraw) {
-            auto it = info_base_->peer_fib_.find({ peer_session.GetSessionId(), sns.id });
-            if (it != info_base_->peer_fib_.end()) {
-                for (auto& [out_peer_sess_id, entry] : it->second) {
-                    if (out_peer_sess_id == 0)
-                        continue;
-
-                    CloseFibStreams(entry);
-
-                    auto out_peer_sess = entry.peer_session.lock();
-                    out_peer_sess->RemovePeerSnsSourceNode(peer_session.GetSessionId(), sns.id, 0);
-                }
-
-                info_base_->peer_fib_.erase(it);
+            // The control stream can pass the object streams. The SNS stays until the streams that use it end.
+            if (peer_session.ReceivingOn(sns.id)) {
+                info_base_->withdrawn_sns_.emplace(peer_session.GetSessionId(), sns.id);
+            } else {
+                DropIngressSns(peer_session.GetSessionId(), sns.id);
             }
-
             return;
         }
+        info_base_->withdrawn_sns_.erase({ peer_session.GetSessionId(), sns.id });
 
         auto [fib_it, new_ingress] = info_base_->peer_fib_.try_emplace({ peer_session.GetSessionId(), sns.id });
         if (new_ingress) {
@@ -1879,6 +1849,18 @@ namespace moq::fabric {
         throw std::invalid_argument("Peer session id does not exist");
     }
 
+    std::shared_ptr<PeerSession> Engine::FindPeerSession(const PeerSessionId peer_session_id)
+    {
+        std::lock_guard lock(mutex_);
+        if (const auto it = server_peer_sessions_.find(peer_session_id); it != server_peer_sessions_.end()) {
+            return it->second;
+        }
+        if (const auto it = client_peer_sessions_.find(peer_session_id); it != client_peer_sessions_.end()) {
+            return it->second;
+        }
+        return nullptr;
+    }
+
     void Engine::SendKnownNodes(PeerSession& peer_session)
     {
         for (auto [key, node_item] : info_base_->nodes_) {
@@ -1999,7 +1981,7 @@ namespace moq::fabric {
         try {
             const auto rows = LoadSubscribeSequenceFile(SubscribeSequencePath(config_));
             for (const auto& row : rows) {
-                info_base_->SeedSequence(row.track_hash, node_info_.id, row.seq, row.epoch);
+                info_base_->SeedSequence(row.track, node_info_.id, row.seq, row.epoch);
             }
         } catch (const std::exception&) {
             // A missing or unreadable sequence file starts the counter at zero.
@@ -2027,7 +2009,7 @@ namespace moq::fabric {
 
     void Engine::RelayLiveSubscribe(PeerSessionId from, SubscribeInfo& subscribe_info)
     {
-        const auto hash = subscribe_info.details.track_hash.track_fullname_hash;
+        const auto hash = subscribe_info.track.Key();
         const auto subscriber = subscribe_info.track.source_node_id;
 
         std::vector<NodeIdValueType> publishers;
@@ -2244,17 +2226,17 @@ namespace moq::fabric {
         DialAfterInboundLoss(host);
     }
 
-    void Engine::HoldPublish(std::uint64_t track_hash, HeldPublish publish)
+    void Engine::HoldPublish(TrackKey track, HeldPublish publish)
     {
         if (!publish.data) {
             return;
         }
-        held_publish_[track_hash].push_back(std::move(publish));
+        held_publish_[track].push_back(std::move(publish));
     }
 
-    void Engine::ReplayHeldPublishes(const std::vector<std::uint64_t>& tracks)
+    void Engine::ReplayHeldPublishes(const std::vector<TrackKey>& tracks)
     {
-        std::vector<std::pair<std::uint64_t, HeldPublish>> batch;
+        std::vector<std::pair<TrackKey, HeldPublish>> batch;
         {
             std::lock_guard lock(info_base_->mutex_);
             for (const auto track : tracks) {
@@ -2282,7 +2264,7 @@ namespace moq::fabric {
 
     void Engine::MoveSubscriberToBest(NodeIdValueType node_id)
     {
-        std::vector<std::uint64_t> tracks;
+        std::vector<TrackKey> tracks;
         struct IngressReplay
         {
             PeerSessionId id{ 0 };
@@ -2297,13 +2279,13 @@ namespace moq::fabric {
                 return;
             }
 
-            for (const auto& [track_hash, by_source] : info_base_->subscribes_) {
+            for (const auto& [track, by_source] : info_base_->subscribes_) {
                 if (by_source.contains(node_id)) {
-                    tracks.push_back(track_hash);
+                    tracks.push_back(track);
                 }
             }
-            for (const auto track_hash : tracks) {
-                MoveClientTrack(track_hash, node_id, best, best_weak);
+            for (const auto& track : tracks) {
+                MoveClientTrack(track, node_id, best, best_weak);
             }
             MovePeerEgress(node_id, best, best_weak);
 
@@ -2350,10 +2332,10 @@ namespace moq::fabric {
     }
 
     bool Engine::OtherSubscriberUses(const std::shared_ptr<PeerSession>& session,
-                                     std::uint64_t track_hash,
+                                     TrackKey track,
                                      NodeIdValueType except_node)
     {
-        const auto subs = info_base_->subscribes_.find(track_hash);
+        const auto subs = info_base_->subscribes_.find(track);
         if (subs == info_base_->subscribes_.end() || !session) {
             return false;
         }
@@ -2370,12 +2352,12 @@ namespace moq::fabric {
         return false;
     }
 
-    void Engine::MoveClientTrack(std::uint64_t track_hash,
+    void Engine::MoveClientTrack(TrackKey track,
                                  NodeIdValueType node_id,
                                  const std::shared_ptr<PeerSession>& best,
                                  const std::weak_ptr<PeerSession>& best_weak)
     {
-        const auto sub = info_base_->subscribes_.find(track_hash);
+        const auto sub = info_base_->subscribes_.find(track);
         if (sub == info_base_->subscribes_.end()) {
             return;
         }
@@ -2384,9 +2366,9 @@ namespace moq::fabric {
             return;
         }
 
-        const auto [sns_id, is_new] = best->AddSubscribeSourceNode(track_hash, node_id, si->second.details.priority);
+        const auto [sns_id, is_new] = best->AddSubscribeSourceNode(track, node_id, si->second.details.priority);
         auto [fib_it, inserted] = info_base_->client_fib_.try_emplace(
-          { track_hash, best->GetSessionId() },
+          { track, best->GetSessionId() },
           ForwardingBase::FibEntry{ static_cast<uint64_t>(std::rand()), {}, sns_id, best_weak });
         if (!inserted) {
             fib_it->second.drain = false;
@@ -2395,8 +2377,8 @@ namespace moq::fabric {
         }
 
         std::vector<PeerSessionId> stale;
-        for (auto it = info_base_->client_fib_.lower_bound({ track_hash, 0 });
-             it != info_base_->client_fib_.end() && it->first.first == track_hash;
+        for (auto it = info_base_->client_fib_.lower_bound({ track, 0 });
+             it != info_base_->client_fib_.end() && it->first.first == track;
              ++it) {
             if (it->first.second != best->GetSessionId()) {
                 stale.push_back(it->first.second);
@@ -2407,19 +2389,19 @@ namespace moq::fabric {
             SPDLOG_LOGGER_INFO(LOGGER,
                                "Subscriber {} track {} new streams use peer session {} (previous sessions: {})",
                                NodeId().Value(node_id),
-                               track_hash,
+                               track.fullname_hash,
                                best->GetSessionId(),
                                stale.size());
         }
 
         for (const auto session_id : stale) {
-            RetireClientEgress(track_hash, session_id, node_id);
+            RetireClientEgress(track, session_id, node_id);
         }
     }
 
-    void Engine::RetireClientEgress(std::uint64_t track_hash, PeerSessionId session_id, NodeIdValueType moved_node)
+    void Engine::RetireClientEgress(TrackKey track, PeerSessionId session_id, NodeIdValueType moved_node)
     {
-        auto it = info_base_->client_fib_.find({ track_hash, session_id });
+        auto it = info_base_->client_fib_.find({ track, session_id });
         if (it == info_base_->client_fib_.end()) {
             return;
         }
@@ -2434,16 +2416,16 @@ namespace moq::fabric {
             return;
         }
 
-        if (OtherSubscriberUses(session, track_hash, moved_node)) {
-            session->RemoveSubscribeSourceNode(track_hash, moved_node);
+        if (OtherSubscriberUses(session, track, moved_node)) {
+            session->RemoveSubscribeSourceNode(track, moved_node);
             return;
         }
 
         if (it->second.streams.empty()) {
-            const auto nodes = session->SubscribeSourceNodes(track_hash);
+            const auto nodes = session->SubscribeSourceNodes(track);
             info_base_->client_fib_.erase(it);
             for (const auto node : nodes) {
-                session->RemoveSubscribeSourceNode(track_hash, node);
+                session->RemoveSubscribeSourceNode(track, node);
             }
             return;
         }
@@ -2452,7 +2434,7 @@ namespace moq::fabric {
         SPDLOG_LOGGER_INFO(LOGGER,
                            "Keeping {} open stream(s) for track {} on peer session {} until they end",
                            it->second.streams.size(),
-                           track_hash,
+                           track.fullname_hash,
                            session_id);
     }
 
@@ -2561,9 +2543,9 @@ namespace moq::fabric {
         }
     }
 
-    void Engine::ReleaseDrainedClient(std::uint64_t track_hash, PeerSessionId session_id)
+    void Engine::ReleaseDrainedClient(TrackKey track, PeerSessionId session_id)
     {
-        auto it = info_base_->client_fib_.find({ track_hash, session_id });
+        auto it = info_base_->client_fib_.find({ track, session_id });
         if (it == info_base_->client_fib_.end() || !it->second.drain || !it->second.streams.empty()) {
             return;
         }
@@ -2571,11 +2553,11 @@ namespace moq::fabric {
         auto session = it->second.peer_session.lock();
         std::vector<NodeIdValueType> nodes;
         if (session) {
-            nodes = session->SubscribeSourceNodes(track_hash);
+            nodes = session->SubscribeSourceNodes(track);
         }
         info_base_->client_fib_.erase(it);
         for (const auto node : nodes) {
-            session->RemoveSubscribeSourceNode(track_hash, node);
+            session->RemoveSubscribeSourceNode(track, node);
         }
     }
 
@@ -2596,6 +2578,30 @@ namespace moq::fabric {
         if (fib->second.empty()) {
             info_base_->peer_fib_.erase(fib);
         }
+    }
+
+    void Engine::SnsUnused(PeerSessionId peer_session_id, SubscribeNodeSetId sns)
+    {
+        std::lock_guard engine_lock(mutex_);
+        std::lock_guard ib_lock(info_base_->mutex_);
+        if (info_base_->withdrawn_sns_.erase({ peer_session_id, sns }) != 0) {
+            DropIngressSns(peer_session_id, sns);
+        }
+    }
+
+    void Engine::DropIngressSns(PeerSessionId ingress_id, SubscribeNodeSetId sns)
+    {
+        const auto fib = info_base_->peer_fib_.find({ ingress_id, sns });
+        if (fib == info_base_->peer_fib_.end()) {
+            return;
+        }
+        for (auto& [_, entry] : fib->second) {
+            CloseFibStreams(entry);
+            if (const auto out = entry.peer_session.lock()) {
+                out->RemovePeerSnsSourceNode(ingress_id, sns, 0);
+            }
+        }
+        info_base_->peer_fib_.erase(fib);
     }
 
     void Engine::CloseFibStreams(ForwardingBase::FibEntry& entry)
@@ -2625,7 +2631,7 @@ namespace moq::fabric {
 
         // The QUIC connection is already gone, so these streams will not finish or reset on their own.
         for (const auto& stream : purged.streams) {
-            delegate->OnPeerStreamClosed(stream.track_hash, stream.local_stream_id, true);
+            delegate->OnPeerStreamClosed(stream.track.scope_id, stream.track.fullname_hash, stream.local_stream_id, true);
         }
     }
 
@@ -2674,8 +2680,10 @@ namespace moq::fabric {
         ib_lock.unlock();
         engine_lock.unlock();
         if (auto* delegate = LoadDelegate(); delegate != nullptr && delivered) {
-            delegate->OnPeerStreamClosed(
-              delivered->track_hash, delivered->local_stream_id, flag == StreamClose::kReset);
+            delegate->OnPeerStreamClosed(delivered->track.scope_id,
+                                         delivered->track.fullname_hash,
+                                         delivered->local_stream_id,
+                                         flag == StreamClose::kReset);
         }
     }
 

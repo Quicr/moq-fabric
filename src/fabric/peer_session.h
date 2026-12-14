@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -65,7 +66,11 @@ namespace moq::fabric {
         /// Install callbacks. Called after the session is owned by the engine map.
         void Attach(const std::shared_ptr<QuicConnection>& connection);
 
-        PeerSessionId GetSessionId() const { return connection_ ? connection_->Id() : 0; }
+        PeerSessionId GetSessionId() const
+        {
+            const auto connection = Connection();
+            return connection ? connection->Id() : 0;
+        }
 
         /// Accepted when this session was created for an inbound connection.
         bool Inbound() const { return is_inbound_; }
@@ -115,6 +120,9 @@ namespace moq::fabric {
 
         void CloseStream(const std::shared_ptr<QuicStream>& stream, StreamClose flag);
 
+        /// True while an object stream from the peer uses this SNS. Call it on the connection's thread.
+        bool ReceivingOn(SubscribeNodeSetId sns_id) const;
+
         void FinishStream(const std::shared_ptr<QuicStream>& stream);
         void SendNodeInfo(const NodeInfo& node_info, bool withdraw = false) const;
         /**
@@ -136,18 +144,18 @@ namespace moq::fabric {
                                                                  NodeIdValueType sub_node_id,
                                                                  uint8_t priority);
 
-        std::pair<SubscribeNodeSetId, bool> AddSubscribeSourceNode(std::uint64_t full_name_hash,
+        std::pair<SubscribeNodeSetId, bool> AddSubscribeSourceNode(TrackKey track,
                                                                    NodeIdValueType sub_node_id,
                                                                    uint8_t priority);
 
-        std::pair<bool, bool> RemoveSubscribeSourceNode(std::uint64_t full_name_hash, NodeIdValueType sub_node_id);
+        std::pair<bool, bool> RemoveSubscribeSourceNode(TrackKey track, NodeIdValueType sub_node_id);
 
         std::pair<bool, bool> RemovePeerSnsSourceNode(PeerSessionId in_peer_session_id,
                                                       SubscribeNodeSetId in_sns_id,
                                                       NodeIdValueType sub_node_id);
 
         /// Subscriber nodes currently named by the subscribe SNS for this track. Empty when there is none.
-        std::vector<NodeIdValueType> SubscribeSourceNodes(std::uint64_t full_name_hash) const;
+        std::vector<NodeIdValueType> SubscribeSourceNodes(TrackKey track) const;
 
         /// Egress SNS created for one ingress SNS. Empty when this session has none.
         std::optional<SubscribeNodeSet> FindPeerSns(PeerSessionId in_peer_session_id,
@@ -174,10 +182,15 @@ namespace moq::fabric {
         std::vector<PendingData> TakePending(SubscribeNodeSetId sns_id);
 
       private:
-        bool IsUsable() const { return connection_ != nullptr && !connection_closed_; }
+        std::shared_ptr<QuicConnection> Connection() const;
+        /// The connection until the transport closes, else null.
+        std::shared_ptr<QuicConnection> UsableConnection() const;
+        bool IsUsable() const { return UsableConnection() != nullptr; }
 
         void SendConnect();
         void SendConnectOk() const;
+        /// Close the connection on a later turn of its loop.
+        void Reject();
         SubscribeNodeSetId NextSnsId();
         void SendControl(std::vector<uint8_t> msg) const;
         void ProcessControlMessage();
@@ -201,20 +214,19 @@ namespace moq::fabric {
 
       private:
         Engine& manager_;
-        StatusValue status_{ StatusValue::kConnecting };
+        std::atomic<StatusValue> status_{ StatusValue::kConnecting };
 
         bool is_inbound_{ false };
-        bool connection_closed_{ false };
+        std::atomic<bool> connection_closed_{ false };
 
         /// Fabric-session metric. Zero leaves the node metric unchanged.
         std::atomic<std::uint64_t> session_metric_{ 0 };
 
-        std::map<std::uint64_t, SubscribeNodeSet> sub_sns_;
+        std::map<TrackKey, SubscribeNodeSet> sub_sns_;
         std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, SubscribeNodeSet> peer_sns_;
         SubscribeNodeSetId last_sns_id_{ 0 };
 
         std::shared_ptr<QuicStream> control_stream_;
-        std::optional<std::uint64_t> control_stream_id_;
         std::atomic<bool> control_stream_open_{ false };
         /// Object streams received from this peer that have not closed.
         std::atomic<std::uint64_t> open_rx_streams_{ 0 };
@@ -223,6 +235,9 @@ namespace moq::fabric {
         std::map<std::uint64_t, std::vector<uint8_t>> rx_pending_;
         std::map<SubscribeNodeSetId, std::vector<PendingData>> pending_data_;
 
+        /// Guards connection_ and control_stream_. Teardown and application threads change them while the
+        /// packet thread reads them. Held only to copy or assign.
+        mutable std::mutex connection_mutex_;
         std::shared_ptr<QuicConnection> connection_;
     };
 

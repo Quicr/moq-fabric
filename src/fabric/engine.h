@@ -66,7 +66,7 @@ namespace moq::fabric {
         void Announce(const TrackName& name, Announcement kind, Encoding encoding, bool withdraw = false);
         void Subscribe(const TrackName& name, const SubscribeParams& params);
         void UpdateSubscribe(const TrackName& name, const SubscribeParams& params);
-        void Unsubscribe(uint64_t track_fullname_hash);
+        void Unsubscribe(TrackKey track);
 
         enum class NodeChannelStatus : uint8_t
         {
@@ -80,19 +80,19 @@ namespace moq::fabric {
 
         std::set<NodeIdValueType> GetOriginNodeId(FullName full_name);
 
-        bool HasSubscribers(uint64_t track_fullname_hash) const;
+        bool HasSubscribers(TrackKey track) const;
 
         void ForwardingBaseSyncPeer(PeerSession& peer_session);
         void SnsReceived(PeerSession& peer_session, const SubscribeNodeSet& sns, bool withdraw = false);
 
+        /// No stream from the peer uses this SNS any more. Drops the SNS if the peer has withdrawn it.
+        void SnsUnused(PeerSessionId peer_session_id, SubscribeNodeSetId sns);
+
         void CloseStream(PeerSessionId peer_session_id, SubscribeNodeSetId sns, uint64_t stream_id, StreamClose flag);
 
-        void EndSubgroup(std::uint64_t track_full_name_hash,
-                         uint64_t group_id,
-                         uint64_t subgroup_id,
-                         bool reset = false);
+        void EndSubgroup(TrackKey track, uint64_t group_id, uint64_t subgroup_id, bool reset = false);
 
-        void SendData(std::uint64_t track_full_name_hash,
+        void SendData(TrackKey track,
                       uint8_t priority,
                       uint32_t ttl,
                       DataType type,
@@ -153,6 +153,8 @@ namespace moq::fabric {
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
         void PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw = false);
         std::shared_ptr<PeerSession> GetPeerSession(PeerSessionId peer_session_id);
+        /// Null when neither map holds the id. Takes mutex_. Call it without either engine lock held.
+        std::shared_ptr<PeerSession> FindPeerSession(PeerSessionId peer_session_id);
 
         /**
          * @brief Point new streams for one subscriber node at the peer now selected as best
@@ -174,22 +176,23 @@ namespace moq::fabric {
         };
 
         /// Caller holds info_base_->mutex_.
-        void HoldPublish(std::uint64_t track_hash, HeldPublish publish);
+        void HoldPublish(TrackKey track, HeldPublish publish);
         /// Send objects held for these tracks. Takes and releases the forwarding lock.
-        void ReplayHeldPublishes(const std::vector<std::uint64_t>& tracks);
-        void MoveClientTrack(std::uint64_t track_hash,
+        void ReplayHeldPublishes(const std::vector<TrackKey>& tracks);
+        void MoveClientTrack(TrackKey track,
                              NodeIdValueType node_id,
                              const std::shared_ptr<PeerSession>& best,
                              const std::weak_ptr<PeerSession>& best_weak);
-        void RetireClientEgress(std::uint64_t track_hash, PeerSessionId session_id, NodeIdValueType moved_node);
+        void RetireClientEgress(TrackKey track, PeerSessionId session_id, NodeIdValueType moved_node);
         void MovePeerEgress(NodeIdValueType node_id,
                             const std::shared_ptr<PeerSession>& best,
                             const std::weak_ptr<PeerSession>& best_weak);
         bool OtherSubscriberUses(const std::shared_ptr<PeerSession>& session,
-                                 std::uint64_t track_hash,
+                                 TrackKey track,
                                  NodeIdValueType except_node);
-        void ReleaseDrainedClient(std::uint64_t track_hash, PeerSessionId session_id);
+        void ReleaseDrainedClient(TrackKey track, PeerSessionId session_id);
         void ReleaseDrainedPeerEgress(PeerSessionId ingress_id, SubscribeNodeSetId sns, PeerSessionId egress_id);
+        void DropIngressSns(PeerSessionId ingress_id, SubscribeNodeSetId sns);
 
         static void CloseFibStreams(ForwardingBase::FibEntry& entry);
         /// Tell the delegate that streams delivered from a purged session will not close on their own.
@@ -197,10 +200,10 @@ namespace moq::fabric {
 
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 
-        bool stop_{ false };
+        std::atomic<bool> stop_{ false };
         /// New subgroups skipped because every egress was drained or the stream open failed.
         /// Touched only while info_base_->mutex_ is held.
-        std::map<std::uint64_t, std::vector<HeldPublish>> held_publish_;
+        std::map<TrackKey, std::vector<HeldPublish>> held_publish_;
         std::mutex mutex_;
         std::shared_ptr<ForwardingBase> info_base_;
         std::atomic<Delegate*> delegate_{ nullptr };

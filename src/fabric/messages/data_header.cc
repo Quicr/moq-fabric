@@ -25,14 +25,14 @@ namespace moq::fabric {
 
         switch (type) {
             case DataType::kDatagram:
-                size += sizeof(sns_id) + sizeof(track_full_name_hash);
+                size += sizeof(sns_id) + sizeof(track_full_name_hash) + sizeof(scope_id.value);
                 break;
 
             case DataType::kExistingStream:
                 break;
 
             case DataType::kNewStream:
-                size += sizeof(sns_id) + sizeof(track_full_name_hash);
+                size += sizeof(sns_id) + sizeof(track_full_name_hash) + sizeof(scope_id.value);
                 size += sizeof(priority) + sizeof(ttl);
                 break;
         }
@@ -71,6 +71,9 @@ namespace moq::fabric {
                 track_full_name_hash = ValueOf<uint64_t>({ it, it + 8 });
                 it += 8;
 
+                scope_id = ScopeId{ ValueOf<uint64_t>({ it, it + 8 }) };
+                it += 8;
+
                 break;
             }
 
@@ -79,6 +82,9 @@ namespace moq::fabric {
                 it += 4;
 
                 track_full_name_hash = ValueOf<uint64_t>({ it, it + 8 });
+                it += 8;
+
+                scope_id = ScopeId{ ValueOf<uint64_t>({ it, it + 8 }) };
                 it += 8;
 
                 priority = *it++;
@@ -115,7 +121,10 @@ namespace moq::fabric {
                 auto tfn_bytes = BytesOf(data_object.track_full_name_hash);
                 data.insert(data.end(), tfn_bytes.rbegin(), tfn_bytes.rend());
 
-                *header_len += sns_id_bytes.size() + tfn_bytes.size();
+                auto scope_bytes = BytesOf(data_object.scope_id.value);
+                data.insert(data.end(), scope_bytes.rbegin(), scope_bytes.rend());
+
+                *header_len += sns_id_bytes.size() + tfn_bytes.size() + scope_bytes.size();
                 break;
             }
 
@@ -126,12 +135,16 @@ namespace moq::fabric {
                 auto tfn_bytes = BytesOf(data_object.track_full_name_hash);
                 data.insert(data.end(), tfn_bytes.rbegin(), tfn_bytes.rend());
 
+                auto scope_bytes = BytesOf(data_object.scope_id.value);
+                data.insert(data.end(), scope_bytes.rbegin(), scope_bytes.rend());
+
                 data.push_back(data_object.priority);
 
                 auto ttl_bytes = BytesOf(data_object.ttl);
                 data.insert(data.end(), ttl_bytes.rbegin(), ttl_bytes.rend());
 
-                *header_len += sns_id_bytes.size() + tfn_bytes.size() + sizeof(data_object.priority) + ttl_bytes.size();
+                *header_len += sns_id_bytes.size() + tfn_bytes.size() + scope_bytes.size() +
+                               sizeof(data_object.priority) + ttl_bytes.size();
 
                 break;
             }

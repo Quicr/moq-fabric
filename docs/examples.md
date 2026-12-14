@@ -65,7 +65,7 @@ Run each command in its own terminal. Ctrl-C or `SIGTERM` stops that process.
   --peer 127.0.0.1:33434
 ```
 
-The producer and subscriber use the default track `demo/object`. The subscriber log shows `received hello 1`, then `hello 2`, and so on, one line a second. The producer log shows `subscriber joined` and `sent datagram group N`. The relay log shows `track announced demo/object` and `subscribe demo/object`.
+The producer and subscriber use the default track `demo/object`. The subscriber log shows `received hello 1`, then `hello 2`, and so on, one line a second. The producer log shows `subscriber joined` and `sent datagram group N`. The relay log shows `track announced 0:demo/object` and `subscribe 0:demo/object`. The `0:` prefix is the scope.
 
 ```mermaid
 flowchart LR
@@ -159,10 +159,10 @@ peers.SetDelegate(nullptr);
 | --- | --- |
 | `OnPeerUp` | `peer up session <id>` after a handshake. |
 | `OnPeerDown` | `peer down session <id>` when that session drops. |
-| `OnPeerTrack` | `track announced` or `track withdrawn`, plus the namespace and name. |
+| `OnPeerTrack` | `track announced` or `track withdrawn`, plus the scope, namespace, and name. |
 | `OnPeerNamespace` | The same for a namespace-only announcement. |
 | `OnPeerSubscribe` | `subscribe <track> hash <full-name hash>`. |
-| `OnPeerUnsubscribe` | The hash, and whether some other peer still subscribes. |
+| `OnPeerUnsubscribe` | The scope and hash, and whether some other peer still subscribes. |
 
 `OnPeerData` is left at the empty default. A relay that does not call `Subscribe` has no local subscription, so object bytes are forwarded to other peers and are not delivered to this delegate.
 
@@ -177,7 +177,7 @@ Dials one or more relays as `NodeType::kStub`, announces one track, and publishe
 ```text
 moq_fabric_producer --cert FILE --key FILE --peer HOST:PORT
                      [--node-id ID] [--listen PORT]
-                     [--namespace TEXT] [--track TEXT]
+                     [--namespace TEXT] [--track TEXT] [--scope N]
                      [--interval-ms N] [--payload TEXT]
 ```
 
@@ -189,12 +189,13 @@ moq_fabric_producer --cert FILE --key FILE --peer HOST:PORT
 | `--listen` | `33450` | UDP port this process binds. Do not dial it from the relay. |
 | `--namespace` | `demo` | One namespace tuple. |
 | `--track` | `object` | Track name. Together with the namespace this is `demo/object`. |
+| `--scope` | `0` | Scope ID of the track. It reaches only subscribers in the same scope. |
 | `--interval-ms` | `1000` | Delay between later objects. From 1 to 600000. |
 | `--payload` | `hello` | Object text. A space and a sequence number are appended, so the first object is `hello 1`. |
 
 `--type` is rejected. The node type is always `kStub`.
 
-The subscriber must use the same `--namespace` and `--track`. A second producer of a different track can share the relay:
+The subscriber must use the same `--namespace`, `--track`, and `--scope`. With another `--scope`, a second producer of the same name publishes a different track. A second producer of a different track can share the relay:
 
 ```sh
 ./build/examples/moq_fabric_producer \
@@ -205,10 +206,10 @@ The subscriber must use the same `--namespace` and `--track`. A second producer 
 
 ### How the producer uses the API
 
-The track is one namespace tuple plus a name. `HashTrack` is the full-name hash used later by `SendData` and by the subscribe callbacks.
+The track is one namespace tuple plus a name, in the scope from `--scope`. `HashTrack` is the full-name hash used later by `SendData` and by the subscribe callbacks. The scope travels beside it.
 
 ```cpp
-const auto track = MakeTrack(name_space, track_name); // name_space = {"demo"}, name = "object"
+const auto track = MakeTrack(name_space, track_name, scope_id); // name_space = {"demo"}, name = "object"
 const auto track_hash = moq::fabric::PeerManager::HashTrack(track);
 ```
 
@@ -224,7 +225,7 @@ Order in `main`:
 
 `Announce` records the track and sends it on sessions that are already up. A session that connects later receives the stored announce during handshake sync. That is why the producer can announce immediately after `SetDelegate`, including when the dial has not finished.
 
-`OnPeerSubscribe` runs on a peering thread. The producer ignores any hash other than its own track. For its track it:
+`OnPeerSubscribe` runs on a peering thread. The producer ignores any scope or hash other than its own track. For its track it:
 
 1. Stores `SubscribeParams::priority` when the subscriber sent a non-zero priority. Zero keeps the previous priority, which starts at 10.
 2. Marks the track as wanted.
@@ -232,7 +233,8 @@ Order in `main`:
 4. Calls `SendData` once, outside the mutex.
 
 ```cpp
-peers->SendData(track_hash,
+peers->SendData(track.scope_id,
+                track_hash,
                 priority,
                 /*ttl_ms=*/1000,
                 moq::fabric::DataType::kDatagram,
@@ -265,7 +267,7 @@ Dials one or more relays as `NodeType::kStub`, subscribes to one track, and prin
 ```text
 moq_fabric_subscriber --cert FILE --key FILE --peer HOST:PORT
                        [--node-id ID] [--listen PORT]
-                       [--namespace TEXT] [--track TEXT]
+                       [--namespace TEXT] [--track TEXT] [--scope N]
 ```
 
 | Flag | Default | Meaning |
@@ -276,6 +278,7 @@ moq_fabric_subscriber --cert FILE --key FILE --peer HOST:PORT
 | `--listen` | `33451` | UDP port this process binds. Do not dial it from the relay. |
 | `--namespace` | `demo` | Must match the producer. |
 | `--track` | `object` | Must match the producer. |
+| `--scope` | `0` | Must match the producer. |
 
 ### How the subscriber uses the API
 
@@ -299,7 +302,7 @@ peers.Subscribe(track, params);
 
 `Subscribe` records local interest and sends it to peers that are already connected. A later handshake sync sends the same subscribe. The local delegate is not called for this node's own subscribe. The producer receives `OnPeerSubscribe`.
 
-`OnPeerData` runs only for a full-name hash this node has subscribed to. The subscriber compares that hash with `HashTrack` of `demo/object` and logs the payload bytes as text. For these datagrams, `is_new_stream` is false and `stream_id` is empty. Those arguments are unused here.
+`OnPeerData` runs only for a scope and full-name hash this node has subscribed to. The subscriber compares them with its `--scope` and `HashTrack` of `demo/object` and logs the payload bytes as text. For these datagrams, `is_new_stream` is false and `stream_id` is empty. Those arguments are unused here.
 
 `OnPeerTrack` logs when the matching track is announced or withdrawn. The subscribe is already in place, so the callback does not call `Subscribe` again. `UpdateSubscribe` would be the call that changes parameters of an existing subscribe.
 
@@ -308,7 +311,7 @@ peers.Subscribe(track, params);
 With the producer and subscriber both dialing one edge, the library moves five kinds of information. The example logs are the application view of that path.
 
 1. Each dial completes a QUIC handshake. `OnPeerUp` runs on the nodes that see the session. The relay's accepted session and the stub's outbound session are different session ids.
-2. The producer's announce is synced to the edge. The edge calls `OnPeerTrack` and forwards the announce to its other peers. The subscriber calls `OnPeerTrack` and prints `track announced demo/object`.
+2. The producer's announce is synced to the edge. The edge calls `OnPeerTrack` and forwards the announce to its other peers. The subscriber calls `OnPeerTrack` and prints `track announced 0:demo/object`.
 3. The subscriber's `Subscribe` reaches the edge. The edge calls `OnPeerSubscribe`, forwards the subscribe, and the producer calls `OnPeerSubscribe`.
 4. The producer `SendData` datagram follows the subscribe back. The edge forwards it. The subscriber's `OnPeerData` prints `received hello N`.
 5. Further datagrams use the same path until the last subscriber is gone or a process stops.

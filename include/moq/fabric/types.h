@@ -72,15 +72,38 @@ namespace moq::fabric {
     };
 
     /**
+     * @brief One MOQT scope, a domain in which track names are unique
+     *
+     * @details Construction from an integer is explicit, so a scope cannot be mistaken for a hash or
+     *      any other integer argument.
+     */
+    struct ScopeId
+    {
+        std::uint64_t value{ 0 };
+
+        constexpr ScopeId() = default;
+        constexpr explicit ScopeId(std::uint64_t id)
+          : value(id)
+        {
+        }
+
+        friend constexpr bool operator==(ScopeId lhs, ScopeId rhs) { return lhs.value == rhs.value; }
+        friend constexpr bool operator!=(ScopeId lhs, ScopeId rhs) { return lhs.value != rhs.value; }
+        friend constexpr bool operator<(ScopeId lhs, ScopeId rhs) { return lhs.value < rhs.value; }
+    };
+
+    /**
      * @brief Track identity carried by the fabric protocol
      *
      * @details The namespace is an ordered list of tuple values, the same shape MoQ uses, without
      *      depending on a MoQ session. `name` is empty when the announcement is namespace-only.
+     *      Two scopes can use the same namespace and name for two different tracks.
      */
     struct TrackName
     {
         std::vector<std::vector<uint8_t>> name_space;
         std::vector<uint8_t> name;
+        ScopeId scope_id;
     };
 
     /**
@@ -148,20 +171,24 @@ namespace moq::fabric {
         /**
          * @brief A peered subscribe was withdrawn
          *
+         * @param scope_id            Scope of the track
          * @param track_hash           Full track name hash
          * @param subscribers_remain   True when some other peer still subscribes to the track
          */
-        virtual void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain)
+        virtual void OnPeerUnsubscribe(ScopeId scope_id, std::uint64_t track_hash, bool subscribers_remain)
         {
+            (void)scope_id;
             (void)track_hash;
             (void)subscribers_remain;
         }
 
         /// A peer announced or withdrew a namespace. `encoding` is the publisher's object draft.
-        virtual void OnPeerNamespace(const std::vector<std::vector<uint8_t>>& name_space,
+        virtual void OnPeerNamespace(ScopeId scope_id,
+                                     const std::vector<std::vector<uint8_t>>& name_space,
                                      Encoding encoding,
                                      bool withdrawn)
         {
+            (void)scope_id;
             (void)name_space;
             (void)encoding;
             (void)withdrawn;
@@ -178,11 +205,13 @@ namespace moq::fabric {
         /// Object bytes from a peer for a name this node subscribed to.
         /// `stream_id` is assigned by this node and is unique across all peering sessions. It is not
         /// the peer's QUIC stream id.
-        virtual void OnPeerData(std::uint64_t track_hash,
+        virtual void OnPeerData(ScopeId scope_id,
+                                std::uint64_t track_hash,
                                 bool is_new_stream,
                                 std::optional<std::uint64_t> stream_id,
                                 std::shared_ptr<const std::vector<uint8_t>> data)
         {
+            (void)scope_id;
             (void)track_hash;
             (void)is_new_stream;
             (void)stream_id;
@@ -191,8 +220,9 @@ namespace moq::fabric {
 
         /// The stream that was carrying objects for a track closed. `stream_id` is the value given to
         /// `OnPeerData`. A purged session reports `reset` because the QUIC stream will not close on its own.
-        virtual void OnPeerStreamClosed(std::uint64_t track_hash, std::uint64_t stream_id, bool reset)
+        virtual void OnPeerStreamClosed(ScopeId scope_id, std::uint64_t track_hash, std::uint64_t stream_id, bool reset)
         {
+            (void)scope_id;
             (void)track_hash;
             (void)stream_id;
             (void)reset;

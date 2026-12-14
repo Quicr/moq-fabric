@@ -17,7 +17,7 @@ namespace moq::fabric {
 #endif
 
     constexpr int kViaRelayMax = 5; ///< Maximum number of best via relays to advertise
-    constexpr uint8_t kProtocolVersion = 1;
+    constexpr uint8_t kProtocolVersion = 1; ///< Stays 1. The ALPN number marks wire-breaking changes.
 
     /// Reads per stream in a single receive callback. Supports bursts without starving other streams.
     constexpr int kReadLoopMaxPerStream = 100;
