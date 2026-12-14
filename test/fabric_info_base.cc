@@ -13,12 +13,11 @@ using moq::fabric::NameSpace;
 std::vector<FullName>
 GenerateFullTrackNames(int count)
 {
-    std::srand(std::time({}));
     std::vector<FullName> full_names;
 
+    // Names must be distinct. The tests count one prefix entry per name.
     for (int i = 0; i < count; i++) {
-        const int rvalue = std::rand();
-        const auto name = std::to_string(rvalue);
+        const auto name = std::to_string(i);
         full_names.push_back({ NameSpace{ "first"s, "second"s, "third"s, "final namespace tuple"s, "r=" + name },
                                { name.begin(), name.end() } });
     }
