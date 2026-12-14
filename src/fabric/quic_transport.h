@@ -22,6 +22,7 @@
 
 #include <picoquic.h>
 #include <picoquic_packet_loop.h>
+#include "thread_confined.h"
 
 namespace moq::fabric {
 
@@ -115,7 +116,8 @@ namespace moq::fabric {
         void Dispatch(std::function<void()> fn);
 
         std::shared_ptr<QuicEndpoint> endpoint_;
-        picoquic_cnx_t* cnx_{ nullptr };
+        /// picoquic is single threaded, so only the endpoint's loop thread may use the connection.
+        ThreadConfined<picoquic_cnx_t*> cnx_;
         uint64_t id_{ 0 };
         Handlers handlers_;
         bool closing_{ false };
