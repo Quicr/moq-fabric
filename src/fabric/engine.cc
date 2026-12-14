@@ -673,7 +673,8 @@ namespace moq::fabric {
                                  std::shared_ptr<const std::vector<uint8_t>> data,
                                  uint64_t data_offset,
                                  SendFlags eflags,
-                                 int open_attempts)
+                                 int open_attempts,
+                                 bool egress_retry)
     {
         // Opening a QUIC stream waits on that connection's packet thread. The forwarding lock cannot
         // be held across that wait: the other thread takes the same lock from its own callback.
@@ -716,6 +717,12 @@ namespace moq::fabric {
                     }
 
                     if (out_peer_sess_id == 0) { // self; Client manager is interested
+                        if (egress_retry) {
+                            // Delivered on the first pass. Another first object would give the
+                            // delegate a second stream id that is never closed.
+                            accepted = true;
+                            continue;
+                        }
                         // TODO(tievens): Consider maintaining a client specific si map to avoid second map lookup
                         const auto sub_it = info_base_->subscribes_.find(data_header.Track());
                         if (sub_it == info_base_->subscribes_.end()) {
@@ -738,6 +745,15 @@ namespace moq::fabric {
                         steps.push_back(std::move(step));
                         accepted = true;
                         continue;
+                    }
+
+                    if (egress_retry && eflags.reliable) {
+                        const auto key = IngressStreamKey(stream_id);
+                        if (entry.streams.contains(key) || entry.opening.contains(key)) {
+                            // This egress already has the stream or is opening it.
+                            accepted = true;
+                            continue;
+                        }
                     }
 
                     auto out_peer_sess = entry.peer_session.lock();
@@ -793,7 +809,7 @@ namespace moq::fabric {
         if (stash) {
             if (auto peer_sess = FindPeerSession(peer_session_id)) {
                 peer_sess->StashPending(PeerSession::PendingData{
-                  is_new_stream, stream_id, data_header, std::move(data), data_offset, eflags });
+                  is_new_stream, stream_id, data_header, std::move(data), data_offset, eflags, egress_retry });
             }
             return;
         }
@@ -889,7 +905,7 @@ namespace moq::fabric {
                         // packet thread, so posting (not invoking) avoids running the retry inline.
                         if (auto ingress = FindPeerSession(peer_session_id)) {
                             ingress->StashPending(PeerSession::PendingData{
-                              is_new_stream, stream_id, data_header, data, data_offset, eflags });
+                              is_new_stream, stream_id, data_header, data, data_offset, eflags, true });
                             if (open_attempts < 2) {
                                 const auto sns_id = data_header.sns_id;
                                 const auto next = open_attempts + 1;
@@ -907,7 +923,8 @@ namespace moq::fabric {
                                                         item.data,
                                                         item.data_offset,
                                                         item.flags,
-                                                        next);
+                                                        next,
+                                                        item.egress_retry);
                                     }
                                 });
                             }
@@ -1717,7 +1734,9 @@ namespace moq::fabric {
                             item.header,
                             item.data,
                             item.data_offset,
-                            item.flags);
+                            item.flags,
+                            0,
+                            item.egress_retry);
         }
     }
 
@@ -2326,7 +2345,9 @@ namespace moq::fabric {
                                 item.header,
                                 item.data,
                                 item.data_offset,
-                                item.flags);
+                                item.flags,
+                                0,
+                                item.egress_retry);
             }
         }
     }

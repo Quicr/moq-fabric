@@ -61,7 +61,8 @@ namespace moq::fabric {
                              std::shared_ptr<const std::vector<uint8_t>> data,
                              uint64_t data_offset,
                              SendFlags eflags,
-                             int open_attempts = 0);
+                             int open_attempts = 0,
+                             bool egress_retry = false);
 
         void Announce(const TrackName& name, Announcement kind, Encoding encoding, bool withdraw = false);
         void Subscribe(const TrackName& name, const SubscribeParams& params);

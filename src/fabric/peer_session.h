@@ -175,6 +175,9 @@ namespace moq::fabric {
             std::shared_ptr<const std::vector<uint8_t>> data;
             uint64_t data_offset{ 0 };
             SendFlags flags;
+            /// Stashed after an egress stream failed to open. The delegate and the other egresses
+            /// already received this object, so a replay must not deliver it to them again.
+            bool egress_retry{ false };
         };
 
         /// Datagrams can arrive before the control message that creates their forwarding entry.
