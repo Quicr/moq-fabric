@@ -1209,6 +1209,37 @@ TEST_CASE("Subscribe callbacks keep the order of the changes")
     }));
 }
 
+TEST_CASE("Another thread can call the peer manager during a subscribe callback from a local announce")
+{
+    // The subscribe arrives first, so the publisher's own announce reports it on the announcing thread.
+    const TestIdentity identity;
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto id = IdOf(track);
+    const auto announcing = std::this_thread::get_id();
+    std::atomic<bool> armed{ false };
+    std::promise<bool> reported;
+    std::future<bool> call;
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    publisher.OnSubscribeChange([&](bool subscribe) {
+        if (!subscribe || std::this_thread::get_id() != announcing || !armed.exchange(false)) {
+            return;
+        }
+        call = std::async(std::launch::async, [&] { return publisher.HasSubscribers(id); });
+        reported.set_value(call.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    });
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    subscriber.Subscribe(track);
+    REQUIRE(publisher.WaitSubscribeCount(id, 1, kWait));
+
+    armed = true;
+    auto during_announce = reported.get_future();
+    publisher.Publish(track, Bytes("start"));
+    REQUIRE(during_announce.wait_for(kWait) == std::future_status::ready);
+    CHECK_MESSAGE(during_announce.get(), "the call waited for the announce's OnPeerSubscribe to return");
+}
+
 TEST_CASE("Three relays with a stub exchange publish, subscribe, and data")
 {
     // stub (kStub) --dial--> parent (edge) <--dial-- far (edge)

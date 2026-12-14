@@ -1337,7 +1337,7 @@ namespace moq::fabric {
 
     void Engine::Announce(const TrackName& track_name, Announcement kind, Encoding encoding, bool withdraw)
     {
-        std::lock_guard lock(info_base_->mutex_);
+        std::unique_lock lock(info_base_->mutex_);
         const auto track_full_name = ToFullName(track_name);
         const bool publish_namespace = kind == Announcement::kNamespace;
         AnnounceInfo ai;
@@ -1470,16 +1470,18 @@ namespace moq::fabric {
             }
 
             for (const auto& sub_info : to_notify) {
-                if (auto* delegate = LoadDelegate()) {
-                    SPDLOG_LOGGER_INFO(LOGGER,
-                                       "Notifying delegate of subscribe fullname: {}",
-                                       sub_info.details.track_hash.track_fullname_hash);
-                    delegate->OnPeerSubscribe(ToTrackName(sub_info.track),
-                                              sub_info.details.track_hash.track_fullname_hash,
-                                              ToParams(sub_info));
-                }
+                SPDLOG_LOGGER_INFO(LOGGER,
+                                   "Notifying delegate of subscribe fullname: {}",
+                                   sub_info.details.track_hash.track_fullname_hash);
+                subscribe_events_.push_back([name = ToTrackName(sub_info.track),
+                                             track_hash = sub_info.details.track_hash.track_fullname_hash,
+                                             params = ToParams(sub_info)](Delegate& delegate) {
+                    delegate.OnPeerSubscribe(name, track_hash, params);
+                });
             }
         }
+
+        ReportSubscribeEvents(lock);
     }
 
     // -------------------------------------------------------------
