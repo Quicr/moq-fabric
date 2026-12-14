@@ -654,6 +654,27 @@ namespace {
             });
         }
 
+        bool WaitByteCount(std::uint64_t track_hash, std::size_t minimum, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            return app_.cv.wait_for(lock, timeout, [&] {
+                std::size_t count = 0;
+                for (const auto& chunk : app_.history[track_hash]) {
+                    count += chunk.size();
+                }
+                return count >= minimum;
+            });
+        }
+
+        bool WaitPublishes(const std::string& contact, std::uint64_t expected, std::chrono::milliseconds timeout)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            while (Publishes(contact) != expected && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return Publishes(contact) == expected;
+        }
+
         std::string Debug()
         {
             std::lock_guard lock(app_.mu);
@@ -1194,6 +1215,36 @@ TEST_CASE("Removing the direct peer sends the next subgroup both ways through th
     right.Send(right_hash, DataType::kNewStream, 2, Bytes("right-via"));
     REQUIRE_MESSAGE(right.WaitBytes(left_hash, "left-via", kWait), "left subgroup did not fall back through the via");
     REQUIRE_MESSAGE(left.WaitBytes(right_hash, "right-via", kWait), "right subgroup did not fall back through the via");
+}
+
+TEST_CASE("An SNS withdrawal that passes the last object does not lose it")
+{
+    // left (publisher) <-- via <-- right (subscriber), then right dials left directly.
+    // The open group stays on the via. Its last object takes many packets, and left withdraws the
+    // SNS right behind it, on the control stream.
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto track = MakeTrack("edge-left", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    Exchange(left, track, Bytes("from-left"), right, MakeTrack("edge-right", "live"), Bytes("from-right"));
+    const auto right_publishes = right.Publishes("via-mid");
+
+    left.Send(hash, DataType::kNewStream, 1, Bytes("g1-a"));
+    REQUIRE(right.WaitBytes(hash, "g1-a", kWait));
+    const auto added = right.Add("127.0.0.1", left.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(left.WaitSubscribeTracks("edge-right", 1, kWait), "left did not move right onto the direct peer");
+
+    const auto sent = Bytes("from-left").size() + Bytes("g1-a").size();
+    const std::vector<uint8_t> last(256 * 1024, 'x');
+    left.Send(hash, DataType::kExistingStream, 1, last);
+    left.EndGroup(hash, 1);
+    CHECK_MESSAGE(right.WaitByteCount(hash, sent + last.size(), kWait), "the last object did not arrive in full");
+    CHECK_MESSAGE(right.WaitPublishes("via-mid", right_publishes - 1, kWait), "right kept the withdrawn SNS");
 }
 
 TEST_CASE("Raising a direct session metric moves the next subgroup onto the via")
