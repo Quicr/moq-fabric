@@ -154,6 +154,17 @@ namespace moq::fabric {
                                                       SubscribeNodeSetId in_sns_id,
                                                       NodeIdValueType sub_node_id);
 
+        /// SNS naming only `node_id`, shared by the node channels to that node on this session.
+        /// Advertised again on every call so a refreshed session learns it.
+        SubscribeNodeSetId AddNodeChannelSns(NodeIdValueType node_id, uint8_t priority);
+
+        /// Withdraw the node channel SNS for `node_id`.
+        void RemoveNodeChannelSns(NodeIdValueType node_id);
+
+        /// Bytes of a stream this session opened that were transmitted at least once. Empty when the
+        /// stream or the connection is gone, or the packet thread did not answer in time.
+        std::optional<uint64_t> StreamSentOffset(const std::shared_ptr<QuicStream>& stream) const;
+
         /// Subscriber nodes currently named by the subscribe SNS for this track. Empty when there is none.
         std::vector<NodeIdValueType> SubscribeSourceNodes(TrackKey track) const;
 
@@ -227,6 +238,7 @@ namespace moq::fabric {
 
         std::map<TrackKey, SubscribeNodeSet> sub_sns_;
         std::map<std::pair<PeerSessionId, SubscribeNodeSetId>, SubscribeNodeSet> peer_sns_;
+        std::map<NodeIdValueType, SubscribeNodeSet> node_channel_sns_;
         SubscribeNodeSetId last_sns_id_{ 0 };
 
         std::shared_ptr<QuicStream> control_stream_;

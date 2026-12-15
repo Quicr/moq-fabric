@@ -122,6 +122,34 @@ namespace moq::fabric {
                          uint64_t subgroup_id,
                          bool reset = false);
 
+        /**
+         * @brief Open a unidirectional channel to one node in the fabric
+         *
+         * @details The channel is one QUIC stream whose subscriber node set names only `node_id`.
+         *      Relays forward it like an object stream. There is no scope, track, group, or subgroup.
+         *      The target receives the bytes in Delegate::OnPeerChannelData. Many channels can be open
+         *      to the same node at once.
+         *
+         * @param node_id   Numeric id of the target node, as in PeerSnapshot::node_id
+         * @param type      Channel data type. kAppData, kControlSignaling, kFetchNewStream, or kFetchExistingStream
+         * @param priority  QUIC priority of the channel stream on every hop
+         * @param ttl_ms    Time to transmit each SendToNodeChannel call. Data still unsent at that time
+         *      resets the channel. Zero disables the limit.
+         */
+        NodeChannelResult CreateNodeChannel(std::uint64_t node_id, DataType type, uint8_t priority, uint32_t ttl_ms);
+
+        /**
+         * @brief Close a channel
+         *
+         * @details On the sending node, `reset` false finishes the stream after queued bytes and true
+         *      resets it. On the receiving node, the id from OnPeerChannelData asks the sender to stop,
+         *      and `reset` is not used. No OnPeerChannelClosed follows on this node.
+         */
+        NodeChannelStatus CloseNodeChannel(std::uint64_t channel_id, bool reset = false);
+
+        /// Queue bytes on a channel this node created. The fabric adds no framing to them.
+        NodeChannelStatus SendToNodeChannel(std::uint64_t channel_id, std::shared_ptr<const std::vector<uint8_t>> data);
+
       private:
         struct Impl;
         std::unique_ptr<Impl> impl_;

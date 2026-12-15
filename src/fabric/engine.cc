@@ -593,6 +593,7 @@ namespace moq::fabric {
                 if (!stop_)
                     purged = info_base_->PurgePeerSessionInfo(peer_session_id);
                 ClosePurgedStreams(purged);
+                CloseSessionChannels(peer_session_id, dying, purged);
                 const auto& gone = purged.gone;
 
                 std::vector<SubscribeInfo> remove_sub;
@@ -720,6 +721,12 @@ namespace moq::fabric {
             std::vector<std::shared_ptr<std::vector<uint8_t>>> pending;
         };
 
+        const bool channel = IsChannelType(data_header.type);
+        if (channel && !eflags.reliable) {
+            // Node channels are streams only.
+            return;
+        }
+
         std::vector<Step> steps;
         bool stash = false;
 
@@ -748,20 +755,22 @@ namespace moq::fabric {
                             accepted = true;
                             continue;
                         }
-                        // TODO(tievens): Consider maintaining a client specific si map to avoid second map lookup
-                        const auto sub_it = info_base_->subscribes_.find(data_header.Track());
-                        if (sub_it == info_base_->subscribes_.end()) {
-                            continue;
-                        }
-
-                        const auto& si_it = sub_it->second.find(node_info_.id);
-                        if (si_it == sub_it->second.end()) {
-                            continue;
-                        }
 
                         Step step;
                         step.to_delegate = true;
-                        step.track = si_it->second.track.Key();
+                        if (!channel) {
+                            // TODO(tievens): Consider maintaining a client specific si map to avoid second map lookup
+                            const auto sub_it = info_base_->subscribes_.find(data_header.Track());
+                            if (sub_it == info_base_->subscribes_.end()) {
+                                continue;
+                            }
+
+                            const auto& si_it = sub_it->second.find(node_info_.id);
+                            if (si_it == sub_it->second.end()) {
+                                continue;
+                            }
+                            step.track = si_it->second.track.Key();
+                        }
                         step.client_data = data;
                         if (data_offset != 0) {
                             step.client_data =
@@ -845,6 +854,27 @@ namespace moq::fabric {
                 if (delegate == nullptr) {
                     continue;
                 }
+                if (channel) {
+                    const auto source = data_header.source_node_id;
+                    if (!is_new_stream) {
+                        if (const auto local_id = info_base_->LocalStreamId(peer_session_id, stream_id)) {
+                            delegate->OnPeerChannelData(source, *local_id, data_header.type, false, step.client_data);
+                        }
+                        continue;
+                    }
+
+                    // Same order as a track stream: deliver, then record, so a purge cannot close it first.
+                    const auto local_id = info_base_->NextLocalStreamId();
+                    delegate->OnPeerChannelData(source, local_id, data_header.type, true, step.client_data);
+                    ForwardingBase::DeliveredStream delivered;
+                    delivered.local_stream_id = local_id;
+                    delivered.channel = true;
+                    delivered.source_node_id = source;
+                    if (!info_base_->NoteLocalStream(peer_session_id, stream_id, delivered)) {
+                        delegate->OnPeerChannelClosed(source, local_id, true);
+                    }
+                    continue;
+                }
                 if (!eflags.reliable) {
                     delegate->OnPeerData(
                       step.track.scope_id, step.track.fullname_hash, false, std::nullopt, step.client_data);
@@ -887,6 +917,7 @@ namespace moq::fabric {
                                           is_new_stream,
                                           stream_id,
                                           open_attempts,
+                                          channel,
                                           step = std::move(step)]() mutable {
                 if (step.open_stream) {
                     auto opened = step.session->CreateStream(data_header.priority);
@@ -917,6 +948,11 @@ namespace moq::fabric {
                                 step.stream = inserted_it->second;
                                 if (step.close_after_send) {
                                     entry->second.streams.erase(inserted_it);
+                                } else if (channel) {
+                                    info_base_->channel_hops_[{ step.egress_id, step.stream->id }] =
+                                      ForwardingBase::ChannelHop{
+                                          peer_session_id, data_header.sns_id, stream_id, step.egress_id, step.stream->id
+                                      };
                                 }
                             }
                         }
@@ -1079,6 +1115,9 @@ namespace moq::fabric {
                     set_sns_id = true;
                     eflags.reliable = true;
                     break;
+                default:
+                    // Channel types are sent with SendToNodeChannel.
+                    return;
             }
 
             bool queued{ false };
@@ -1243,6 +1282,483 @@ namespace moq::fabric {
                       ReleaseDrainedClient(track, out.session_id);
                   }
               });
+        }
+    }
+
+    // -------------------------------------------------------------
+    // Node channels
+    // -------------------------------------------------------------
+
+    NodeChannelResult Engine::CreateNodeChannel(NodeIdValueType node_id,
+                                                DataType type,
+                                                uint8_t priority,
+                                                uint32_t ttl_ms)
+    {
+        if (!IsChannelType(type)) {
+            return { NodeChannelStatus::kErrorInvalidDataType, 0 };
+        }
+        if (node_id == 0 || node_id == node_info_.id) {
+            return { NodeChannelStatus::kErrorNoRoute, 0 };
+        }
+
+        std::shared_ptr<PeerSession> session;
+        std::uint64_t channel_id{ 0 };
+        std::shared_ptr<std::vector<uint8_t>> header;
+        {
+            std::lock_guard ib_lock(info_base_->mutex_);
+            session = info_base_->GetBestPeerSession(node_id).lock();
+            if (!session || session->Status() != PeerSession::StatusValue::kConnected ||
+                session->GetSessionId() == 0) {
+                return { NodeChannelStatus::kErrorNoRoute, 0 };
+            }
+
+            DataHeader data_header;
+            data_header.type = type;
+            data_header.sns_id = session->AddNodeChannelSns(node_id, priority);
+            data_header.source_node_id = node_info_.id;
+            data_header.priority = priority;
+            data_header.ttl = ttl_ms;
+            header = std::make_shared<std::vector<uint8_t>>(data_header.Serialize());
+
+            channel_id = info_base_->NextLocalStreamId();
+
+            NodeChannel channel;
+            channel.node_id = node_id;
+            channel.priority = priority;
+            channel.ttl_ms = ttl_ms;
+            channel.session = session;
+            channel.session_id = session->GetSessionId();
+            channel.queued_bytes = header->size();
+            if (ttl_ms != 0) {
+                channel.unsent.push_back(
+                  { channel.queued_bytes, std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms) });
+            }
+
+            std::lock_guard lock(channel_mutex_);
+            auto& use = channel_sns_[{ channel.session_id, node_id }];
+            use.session = session;
+            ++use.channels;
+            channels_.emplace(channel_id, std::move(channel));
+        }
+        channel_cv_.notify_all();
+
+        SPDLOG_LOGGER_DEBUG(LOGGER,
+                            "Node channel {} to node {} via peer session {} type: {} priority: {} ttl: {}",
+                            channel_id,
+                            NodeId().Value(node_id),
+                            session->GetSessionId(),
+                            static_cast<int>(type),
+                            priority,
+                            ttl_ms);
+
+        // CreateStream has to run on the session's packet thread. See SendData.
+        session->OnConnectionThread(
+          [this, channel_id, session, header] { OpenChannelStream(channel_id, session, header); });
+
+        return { NodeChannelStatus::kOk, channel_id };
+    }
+
+    void Engine::OpenChannelStream(std::uint64_t channel_id,
+                                   const std::shared_ptr<PeerSession>& session,
+                                   std::shared_ptr<std::vector<uint8_t>> header)
+    {
+        uint8_t priority{ 0 };
+        uint32_t ttl_ms{ 0 };
+        {
+            std::lock_guard lock(channel_mutex_);
+            const auto it = channels_.find(channel_id);
+            if (it == channels_.end()) {
+                return;
+            }
+            priority = it->second.priority;
+            ttl_ms = it->second.ttl_ms;
+        }
+
+        auto stream = session->CreateStream(priority);
+
+        bool gone{ false };
+        bool close{ false };
+        bool reset{ false };
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> pending;
+        std::vector<ClosedChannel> closed;
+        {
+            std::lock_guard lock(channel_mutex_);
+            const auto it = channels_.find(channel_id);
+            if (it == channels_.end()) {
+                // Reset by the TTL or the session teardown while the open was posted.
+                gone = true;
+            } else if (stream == nullptr) {
+                closed.push_back({ channel_id, it->second.node_id, !it->second.closing });
+                EraseChannel(it);
+            } else {
+                it->second.stream = stream;
+                pending = std::move(it->second.pending);
+                close = it->second.closing;
+                reset = it->second.reset;
+                if (close) {
+                    EraseChannel(it);
+                }
+            }
+        }
+
+        if (stream == nullptr) {
+            NotifyChannelsClosed(closed);
+            return;
+        }
+        if (gone || (close && reset)) {
+            session->CloseStream(stream, StreamClose::kReset);
+            return;
+        }
+
+        const SendFlags eflags{ .reliable = true, .close_stream = false };
+        session->SendData(priority, ttl_ms, stream, eflags, std::move(header));
+        for (auto& chunk : pending) {
+            session->SendData(priority, ttl_ms, stream, eflags, std::move(chunk));
+        }
+        if (close) {
+            session->FinishStream(stream);
+        }
+    }
+
+    NodeChannelStatus Engine::SendToNodeChannel(std::uint64_t channel_id,
+                                                std::shared_ptr<const std::vector<uint8_t>> data)
+    {
+        std::shared_ptr<PeerSession> session;
+        std::shared_ptr<QuicStream> stream;
+        uint8_t priority{ 0 };
+        uint32_t ttl_ms{ 0 };
+        {
+            std::lock_guard lock(channel_mutex_);
+            const auto it = channels_.find(channel_id);
+            if (it == channels_.end() || it->second.closing) {
+                return NodeChannelStatus::kErrorNotFound;
+            }
+            if (!data || data->empty()) {
+                return NodeChannelStatus::kOk;
+            }
+
+            auto& channel = it->second;
+            channel.queued_bytes += data->size();
+            if (channel.ttl_ms != 0) {
+                channel.unsent.push_back({ channel.queued_bytes,
+                                           std::chrono::steady_clock::now() +
+                                             std::chrono::milliseconds(channel.ttl_ms) });
+            }
+            ttl_ms = channel.ttl_ms;
+
+            if (channel.stream == nullptr) {
+                channel.pending.push_back(std::move(data));
+            } else {
+                session = channel.session;
+                stream = channel.stream;
+                priority = channel.priority;
+            }
+        }
+        if (ttl_ms != 0) {
+            channel_cv_.notify_all();
+        }
+
+        if (session) {
+            session->OnConnectionThread([session, stream, priority, ttl_ms, data = std::move(data)]() mutable {
+                session->SendData(
+                  priority, ttl_ms, stream, SendFlags{ .reliable = true, .close_stream = false }, std::move(data));
+            });
+        }
+        return NodeChannelStatus::kOk;
+    }
+
+    NodeChannelStatus Engine::CloseNodeChannel(std::uint64_t channel_id, bool reset)
+    {
+        std::shared_ptr<PeerSession> session;
+        std::shared_ptr<QuicStream> stream;
+        {
+            std::lock_guard lock(channel_mutex_);
+            if (const auto it = channels_.find(channel_id); it != channels_.end()) {
+                if (it->second.closing) {
+                    return NodeChannelStatus::kErrorNotFound;
+                }
+                if (it->second.stream == nullptr) {
+                    // OpenChannelStream sends what was queued, then closes.
+                    it->second.closing = true;
+                    it->second.reset = reset;
+                    return NodeChannelStatus::kOk;
+                }
+                session = it->second.session;
+                stream = it->second.stream;
+                EraseChannel(it);
+            }
+        }
+
+        if (session) {
+            // Queued behind earlier SendToNodeChannel calls on the same thread.
+            session->OnConnectionThread([session, stream, reset] {
+                if (reset) {
+                    session->CloseStream(stream, StreamClose::kReset);
+                } else {
+                    session->FinishStream(stream);
+                }
+            });
+            return NodeChannelStatus::kOk;
+        }
+
+        // A channel another node opened toward this one. The sender is asked to stop.
+        const auto inbound = info_base_->ForgetLocalChannel(channel_id);
+        if (!inbound) {
+            return NodeChannelStatus::kErrorNotFound;
+        }
+        if (const auto ingress = FindPeerSession(inbound->first)) {
+            auto ingress_stream = std::make_shared<QuicStream>();
+            ingress_stream->id = inbound->second;
+            ingress->CloseStream(ingress_stream, StreamClose::kStopSending);
+        }
+        return NodeChannelStatus::kOk;
+    }
+
+    void Engine::EgressStopped(PeerSessionId peer_session_id, uint64_t stream_id)
+    {
+        std::shared_ptr<PeerSession> origin_session;
+        std::shared_ptr<QuicStream> origin_stream;
+        std::vector<ClosedChannel> closed;
+        {
+            std::lock_guard lock(channel_mutex_);
+            for (auto it = channels_.begin(); it != channels_.end(); ++it) {
+                const auto& channel = it->second;
+                if (channel.session_id != peer_session_id || !channel.stream || channel.stream->id != stream_id) {
+                    continue;
+                }
+                origin_session = channel.session;
+                origin_stream = channel.stream;
+                closed.push_back({ it->first, channel.node_id, !channel.closing });
+                EraseChannel(it);
+                break;
+            }
+        }
+
+        if (origin_session) {
+            SPDLOG_LOGGER_DEBUG(LOGGER, "Node channel {} stopped by the remote side", closed.front().channel_id);
+            origin_session->CloseStream(origin_stream, StreamClose::kReset);
+            NotifyChannelsClosed(closed);
+            return;
+        }
+
+        // A relay forwarding the channel. Reset the egress and pass the stop to the ingress.
+        ForwardingBase::ChannelHop hop;
+        std::shared_ptr<PeerSession> egress;
+        std::shared_ptr<QuicStream> egress_stream;
+        {
+            std::lock_guard ib_lock(info_base_->mutex_);
+            const auto it = info_base_->channel_hops_.find({ peer_session_id, stream_id });
+            if (it == info_base_->channel_hops_.end()) {
+                return;
+            }
+            hop = it->second;
+            info_base_->channel_hops_.erase(it);
+
+            bool release{ false };
+            if (const auto fib = info_base_->peer_fib_.find({ hop.ingress_id, hop.sns_id });
+                fib != info_base_->peer_fib_.end()) {
+                if (const auto entry = fib->second.find(hop.egress_id); entry != fib->second.end()) {
+                    const auto key = IngressStreamKey(hop.ingress_stream_id);
+                    if (const auto out = entry->second.streams.find(key); out != entry->second.streams.end()) {
+                        egress = entry->second.peer_session.lock();
+                        egress_stream = out->second;
+                        entry->second.streams.erase(out);
+                    }
+                    release = entry->second.drain && entry->second.Idle();
+                }
+            }
+            if (release) {
+                ReleaseDrainedPeerEgress(hop.ingress_id, hop.sns_id, hop.egress_id);
+            }
+        }
+
+        if (egress && egress_stream) {
+            egress->CloseStream(egress_stream, StreamClose::kReset);
+        }
+        if (const auto ingress = FindPeerSession(hop.ingress_id)) {
+            auto ingress_stream = std::make_shared<QuicStream>();
+            ingress_stream->id = hop.ingress_stream_id;
+            ingress->CloseStream(ingress_stream, StreamClose::kStopSending);
+        }
+    }
+
+    void Engine::EraseChannel(std::map<std::uint64_t, NodeChannel>::iterator it)
+    {
+        const auto use = channel_sns_.find({ it->second.session_id, it->second.node_id });
+        if (use != channel_sns_.end() && use->second.channels > 0 && --use->second.channels == 0) {
+            use->second.idle_since = std::chrono::steady_clock::now();
+        }
+        channels_.erase(it);
+    }
+
+    void Engine::NotifyChannelsClosed(const std::vector<ClosedChannel>& closed)
+    {
+        auto* delegate = LoadDelegate();
+        if (delegate == nullptr) {
+            return;
+        }
+        for (const auto& channel : closed) {
+            if (channel.notify) {
+                delegate->OnPeerChannelClosed(channel.node_id, channel.channel_id, true);
+            }
+        }
+    }
+
+    void Engine::CloseSessionChannels(PeerSessionId session_id,
+                                      const std::shared_ptr<PeerSession>& session,
+                                      const ForwardingBase::SessionPurge& purged)
+    {
+        // A dialer can report its close after the connection is cleared, with session id 0.
+        auto on_session = [&](PeerSessionId id, const std::shared_ptr<PeerSession>& other) {
+            return (session_id != 0 && id == session_id) || (session && other == session);
+        };
+
+        std::vector<ClosedChannel> closed;
+        {
+            std::lock_guard lock(channel_mutex_);
+            for (auto it = channels_.begin(); it != channels_.end();) {
+                if (!on_session(it->second.session_id, it->second.session)) {
+                    ++it;
+                    continue;
+                }
+                closed.push_back({ it->first, it->second.node_id, !it->second.closing });
+                const auto next = std::next(it);
+                EraseChannel(it);
+                it = next;
+            }
+            std::erase_if(channel_sns_,
+                          [&](const auto& use) { return on_session(use.first.first, use.second.session.lock()); });
+        }
+        NotifyChannelsClosed(closed);
+
+        for (const auto& hop : purged.channel_hops) {
+            if (hop.egress_id == session_id) {
+                // The path toward the target is gone. Ask the sender to stop.
+                if (const auto ingress = FindPeerSession(hop.ingress_id)) {
+                    auto stream = std::make_shared<QuicStream>();
+                    stream->id = hop.ingress_stream_id;
+                    ingress->CloseStream(stream, StreamClose::kStopSending);
+                }
+            } else if (const auto egress = FindPeerSession(hop.egress_id)) {
+                // The sender's path is gone. The target will not get a close from upstream.
+                auto stream = std::make_shared<QuicStream>();
+                stream->id = hop.egress_stream_id;
+                egress->CloseStream(stream, StreamClose::kReset);
+            }
+        }
+    }
+
+    void Engine::ExpireChannelSns(std::chrono::steady_clock::time_point now)
+    {
+        std::lock_guard ib_lock(info_base_->mutex_);
+        std::lock_guard lock(channel_mutex_);
+        for (auto it = channel_sns_.begin(); it != channel_sns_.end();) {
+            if (it->second.channels != 0 || now - it->second.idle_since < kChannelSnsLinger) {
+                ++it;
+                continue;
+            }
+            if (const auto session = it->second.session.lock()) {
+                session->RemoveNodeChannelSns(it->first.second);
+            }
+            it = channel_sns_.erase(it);
+        }
+    }
+
+    void Engine::ChannelTtlThread()
+    {
+        struct Check
+        {
+            std::uint64_t channel_id{ 0 };
+            std::shared_ptr<PeerSession> session;
+            std::shared_ptr<QuicStream> stream;
+            std::optional<std::uint64_t> sent;
+        };
+
+        // Retry interval when the packet thread does not report a sent offset.
+        constexpr auto kRetry = std::chrono::milliseconds(50);
+
+        std::unique_lock lock(channel_mutex_);
+        while (!stop_) {
+            auto next = std::chrono::steady_clock::time_point::max();
+            for (const auto& [_, channel] : channels_) {
+                if (!channel.unsent.empty()) {
+                    next = (std::min)(next, channel.unsent.front().deadline);
+                }
+            }
+            if (next == std::chrono::steady_clock::time_point::max()) {
+                channel_cv_.wait_for(lock, std::chrono::seconds(1));
+            } else {
+                channel_cv_.wait_until(lock, next);
+            }
+            if (stop_) {
+                break;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            std::vector<Check> checks;
+            for (const auto& [id, channel] : channels_) {
+                if (!channel.unsent.empty() && channel.unsent.front().deadline <= now) {
+                    checks.push_back({ id, channel.session, channel.stream, std::nullopt });
+                }
+            }
+            if (checks.empty()) {
+                continue;
+            }
+
+            // The offset is read on the packet thread, which can take channel_mutex_.
+            lock.unlock();
+            for (auto& check : checks) {
+                if (check.stream) {
+                    check.sent = check.session->StreamSentOffset(check.stream);
+                }
+            }
+
+            std::vector<ClosedChannel> closed;
+            std::vector<std::pair<std::shared_ptr<PeerSession>, std::shared_ptr<QuicStream>>> resets;
+            lock.lock();
+            for (const auto& check : checks) {
+                const auto it = channels_.find(check.channel_id);
+                if (it == channels_.end()) {
+                    continue;
+                }
+                auto& channel = it->second;
+                if (channel.stream != check.stream) {
+                    // The stream opened after the check was taken. Read it on the next pass.
+                    continue;
+                }
+                if (check.stream && !check.sent) {
+                    channel.unsent.front().deadline = std::chrono::steady_clock::now() + kRetry;
+                    continue;
+                }
+
+                const auto sent = check.sent.value_or(0);
+                while (!channel.unsent.empty() && channel.unsent.front().end_offset <= sent) {
+                    channel.unsent.pop_front();
+                }
+                if (channel.unsent.empty() || channel.unsent.front().deadline > now) {
+                    continue;
+                }
+
+                SPDLOG_LOGGER_INFO(LOGGER,
+                                   "Node channel {} to node {} reset: {} of {} bytes sent within ttl {} ms",
+                                   check.channel_id,
+                                   NodeId().Value(channel.node_id),
+                                   sent,
+                                   channel.unsent.front().end_offset,
+                                   channel.ttl_ms);
+                closed.push_back({ check.channel_id, channel.node_id, !channel.closing });
+                if (channel.stream) {
+                    resets.emplace_back(channel.session, channel.stream);
+                }
+                EraseChannel(it);
+            }
+            lock.unlock();
+
+            for (const auto& [session, stream] : resets) {
+                session->CloseStream(stream, StreamClose::kReset);
+            }
+            NotifyChannelsClosed(closed);
+            lock.lock();
         }
     }
 
@@ -1537,6 +2053,7 @@ namespace moq::fabric {
         LoadSubscribeSequences();
 
         check_thr_ = std::thread(&Engine::CheckThread, this, static_cast<int>(config_.check_interval_ms));
+        channel_ttl_thr_ = std::thread(&Engine::ChannelTtlThread, this);
 
         server_endpoint_ = QuicEndpoint::Listen(config_.tls_cert_filename,
                                                 config_.tls_key_filename,
@@ -1562,6 +2079,13 @@ namespace moq::fabric {
 
         if (check_thr_.joinable())
             check_thr_.join();
+
+        {
+            std::lock_guard lock(channel_mutex_);
+            channel_cv_.notify_all();
+        }
+        if (channel_ttl_thr_.joinable())
+            channel_ttl_thr_.join();
 
         // Callbacks keep a session alive and can run after the map releases it. Disconnect joins
         // outbound packet loops first, while this engine is still intact for those callbacks.
@@ -2114,6 +2638,7 @@ namespace moq::fabric {
         while (not stop_) {
             info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
             SaveSubscribeSequences();
+            ExpireChannelSns(std::chrono::steady_clock::now());
 
             auto check = std::chrono::system_clock::now();
 
@@ -2685,6 +3210,10 @@ namespace moq::fabric {
 
         // The QUIC connection is already gone, so these streams will not finish or reset on their own.
         for (const auto& stream : purged.streams) {
+            if (stream.channel) {
+                delegate->OnPeerChannelClosed(stream.source_node_id, stream.local_stream_id, true);
+                continue;
+            }
             delegate->OnPeerStreamClosed(stream.track.scope_id, stream.track.fullname_hash, stream.local_stream_id, true);
         }
     }
@@ -2692,7 +3221,8 @@ namespace moq::fabric {
     void Engine::CloseStream(PeerSessionId peer_session_id,
                              SubscribeNodeSetId sns,
                              uint64_t stream_id,
-                             StreamClose flag)
+                             StreamClose flag,
+                             bool channel)
     {
         // Engine mutex first, then the forwarding tables. SnsReceived uses that same order.
         std::unique_lock engine_lock(mutex_);
@@ -2700,6 +3230,12 @@ namespace moq::fabric {
 
         // A purge of this session must not close the stream again after this callback.
         const auto delivered = info_base_->ForgetLocalStream(peer_session_id, stream_id);
+
+        if (channel) {
+            std::erase_if(info_base_->channel_hops_, [&](const auto& hop) {
+                return hop.second.ingress_id == peer_session_id && hop.second.ingress_stream_id == stream_id;
+            });
+        }
 
         // Close all egress peer streams related to the ingress stream close
         auto it = info_base_->peer_fib_.find({ peer_session_id, sns });
@@ -2733,7 +3269,10 @@ namespace moq::fabric {
         // After the table walk and the locks, so a callback into the peer manager is safe.
         ib_lock.unlock();
         engine_lock.unlock();
-        if (auto* delegate = LoadDelegate(); delegate != nullptr && delivered) {
+        if (auto* delegate = LoadDelegate(); delegate != nullptr && delivered && delivered->channel) {
+            delegate->OnPeerChannelClosed(
+              delivered->source_node_id, delivered->local_stream_id, flag != StreamClose::kFin);
+        } else if (delegate != nullptr && delivered) {
             delegate->OnPeerStreamClosed(delivered->track.scope_id,
                                          delivered->track.fullname_hash,
                                          delivered->local_stream_id,
@@ -2861,6 +3400,17 @@ namespace moq::fabric {
         return found;
     }
 
+    std::vector<Engine::LocatedPeer> Engine::AdminTargets(const std::string& host, std::uint16_t port)
+    {
+        auto found = LocatePeers(host, port);
+        const bool any_exact =
+          std::any_of(found.begin(), found.end(), [](const LocatedPeer& peer) { return peer.exact; });
+        std::erase_if(found, [&](const LocatedPeer& peer) {
+            return !peer.session || (any_exact ? !peer.exact : !peer.inbound);
+        });
+        return found;
+    }
+
     void Engine::RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase)
     {
         const auto status = session->Status();
@@ -2888,6 +3438,7 @@ namespace moq::fabric {
             info_base_->DetachAnnounceSession(map_key);
             const auto purged = info_base_->PurgePeerSessionInfo(map_key);
             ClosePurgedStreams(purged);
+            CloseSessionChannels(map_key, session, purged);
             for (const auto source : purged.gone) {
                 ForwardWithdrawnSource(map_key, source);
             }
@@ -3004,7 +3555,7 @@ namespace moq::fabric {
         }
     }
 
-    void Engine::EraseRedial(const std::string& host)
+    void Engine::EraseRedial(const std::string& host, std::uint16_t port)
     {
         std::vector<std::pair<std::string, std::uint16_t>> redial;
         {
@@ -3017,7 +3568,7 @@ namespace moq::fabric {
 
         std::vector<std::pair<std::string, std::uint16_t>> drop;
         for (const auto& item : redial) {
-            if (HostsMatch(item.first, host)) {
+            if (item.second == port && HostsMatch(item.first, host)) {
                 drop.push_back(item);
             }
         }
@@ -3104,10 +3655,8 @@ namespace moq::fabric {
         const auto text = PeerAddressText(address, port);
 
         std::vector<std::shared_ptr<PeerSession>> targets;
-        for (const auto& peer : LocatePeers(address, port)) {
-            if ((peer.exact || peer.inbound) && peer.session) {
-                targets.push_back(peer.session);
-            }
+        for (const auto& peer : AdminTargets(address, port)) {
+            targets.push_back(peer.session);
         }
 
         bool remembered{ false };
@@ -3145,12 +3694,7 @@ namespace moq::fabric {
         result.port = port;
         const auto text = PeerAddressText(address, port);
 
-        std::vector<LocatedPeer> targets;
-        for (const auto& peer : LocatePeers(address, port)) {
-            if (peer.exact || peer.inbound) {
-                targets.push_back(peer);
-            }
-        }
+        const auto targets = AdminTargets(address, port);
         if (targets.empty()) {
             result.message = "peer " + text + " does not exist";
             SPDLOG_LOGGER_WARN(LOGGER, "{}", result.message);
@@ -3158,11 +3702,9 @@ namespace moq::fabric {
         }
 
         for (const auto& peer : targets) {
-            const auto remote_host = peer.session->peer_host_;
             RetireSession(peer.session, peer.key, true);
-            EraseRedial(remote_host);
         }
-        EraseRedial(address);
+        EraseRedial(address, port);
 
         result.ok = true;
         result.action = "removed";
@@ -3179,12 +3721,7 @@ namespace moq::fabric {
         result.port = port;
         const auto text = PeerAddressText(address, port);
 
-        std::vector<LocatedPeer> targets;
-        for (const auto& peer : LocatePeers(address, port)) {
-            if (peer.exact || peer.inbound) {
-                targets.push_back(peer);
-            }
-        }
+        const auto targets = AdminTargets(address, port);
         if (targets.empty()) {
             result.message = "peer " + text + " does not exist";
             SPDLOG_LOGGER_WARN(LOGGER, "{}", result.message);

@@ -4,6 +4,7 @@
 #include "quic_transport.h"
 
 #include <picoquic_bbr.h>
+#include <picoquic_internal.h>
 #include <picosocks.h>
 
 #include <atomic>
@@ -233,6 +234,50 @@ namespace moq::fabric {
                 picoquic_stop_sending(self->cnx_, stream_id, 0);
             }
         });
+    }
+
+    std::optional<uint64_t> QuicConnection::StreamSentOffset(uint64_t stream_id)
+    {
+        auto read = [](QuicConnection& connection, uint64_t id) -> std::optional<uint64_t> {
+            if (connection.cnx_ == nullptr || connection.closing_) {
+                return std::nullopt;
+            }
+            // picoquic has no public accessor for this. The stream head is in picoquic_internal.h.
+            if (const auto* stream = picoquic_find_stream(connection.cnx_, id); stream != nullptr) {
+                return stream->sent_offset;
+            }
+            return std::nullopt;
+        };
+
+        if (!endpoint_ || !endpoint_->active_) {
+            return std::nullopt;
+        }
+        if (endpoint_->OnNetworkThread()) {
+            return read(*this, stream_id);
+        }
+
+        struct Result
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool done{ false };
+            std::optional<uint64_t> sent;
+        };
+        auto result = std::make_shared<Result>();
+        endpoint_->Post([self = shared_from_this(), stream_id, result, read] {
+            const auto sent = read(*self, stream_id);
+            std::lock_guard lock(result->mutex);
+            result->sent = sent;
+            result->done = true;
+            result->cv.notify_one();
+        });
+
+        // A loop that is shutting down never runs the task, so the wait is bounded.
+        std::unique_lock lock(result->mutex);
+        if (!result->cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return result->done; })) {
+            return std::nullopt;
+        }
+        return result->sent;
     }
 
     void QuicConnection::Start()

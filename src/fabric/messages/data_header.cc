@@ -35,6 +35,12 @@ namespace moq::fabric {
                 size += sizeof(sns_id) + sizeof(track_full_name_hash) + sizeof(scope_id.value);
                 size += sizeof(priority) + sizeof(ttl);
                 break;
+
+            default:
+                if (IsChannelType(type)) {
+                    size += sizeof(sns_id) + sizeof(source_node_id) + sizeof(priority) + sizeof(ttl);
+                }
+                break;
         }
 
         return size;
@@ -85,6 +91,26 @@ namespace moq::fabric {
                 it += 8;
 
                 scope_id = ScopeId{ ValueOf<uint64_t>({ it, it + 8 }) };
+                it += 8;
+
+                priority = *it++;
+                ttl = ValueOf<uint32_t>({ it, it + 4 });
+                it += 4;
+                break;
+            }
+
+            default: {
+                if (!IsChannelType(type)) {
+                    break;
+                }
+                if (header_len < kChannelHeaderSize || serialized_data.size() < kChannelHeaderSize) {
+                    throw std::invalid_argument("Channel header is too short");
+                }
+
+                sns_id = ValueOf<uint32_t>({ it, it + 4 });
+                it += 4;
+
+                source_node_id = ValueOf<uint64_t>({ it, it + 8 });
                 it += 8;
 
                 priority = *it++;
@@ -146,6 +172,27 @@ namespace moq::fabric {
                 *header_len += sns_id_bytes.size() + tfn_bytes.size() + scope_bytes.size() +
                                sizeof(data_object.priority) + ttl_bytes.size();
 
+                break;
+            }
+
+            default: {
+                if (!IsChannelType(data_object.type)) {
+                    break;
+                }
+
+                auto sns_id_bytes = BytesOf(data_object.sns_id);
+                data.insert(data.end(), sns_id_bytes.rbegin(), sns_id_bytes.rend());
+
+                auto source_bytes = BytesOf(data_object.source_node_id);
+                data.insert(data.end(), source_bytes.rbegin(), source_bytes.rend());
+
+                data.push_back(data_object.priority);
+
+                auto ttl_bytes = BytesOf(data_object.ttl);
+                data.insert(data.end(), ttl_bytes.rbegin(), ttl_bytes.rend());
+
+                *header_len +=
+                  sns_id_bytes.size() + source_bytes.size() + sizeof(data_object.priority) + ttl_bytes.size();
                 break;
             }
         }

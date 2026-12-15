@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -86,6 +87,9 @@ namespace moq::fabric {
         void SendDatagram(std::span<const uint8_t> data);
         void Reset(uint64_t stream_id);
         void StopSending(uint64_t stream_id);
+        /// Stream bytes transmitted at least once. Waits up to 100 ms for the packet thread.
+        /// Empty when picoquic no longer holds the stream or that wait times out.
+        std::optional<uint64_t> StreamSentOffset(uint64_t stream_id);
         void Close();
         // Join this connection's packet loop. Client dials own the loop; the server loop is shared.
         void StopEndpoint();

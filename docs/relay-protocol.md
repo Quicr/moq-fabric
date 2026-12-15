@@ -18,6 +18,7 @@ The application API is [api.md](api.md). Integer fields below are big-endian exc
 - [Path selection](#path-selection)
 - [Subscriber node sets](#subscriber-node-sets)
 - [Objects](#objects)
+- [Node channels](#node-channels)
 - [Messages](#messages)
   - [Common control header](#common-control-header)
   - [Connect](#connect)
@@ -200,6 +201,7 @@ The set is built per egress session:
 
 - The origin groups subscriber source nodes by the session path selection chose for each source. One SNS on that session lists those sources. The full-name hash is not in the SNS. It is in the object header.
 - A relay that receives an SNS looks up each listed node. It adds that node to an egress SNS on the session selected for the node, and advertises that egress SNS. If the list contains this node, objects for a track this node has subscribed to are delivered locally.
+- A [node channel](#node-channels) uses an SNS with one node, the channel target. The origin keeps one such SNS per target on each egress session and shares it among the channels to that target.
 - Removing the last node withdraws the SNS id. Removing one node sends the same id with the smaller set.
 - An egress that still has open streams is kept until those streams end. New streams and datagrams follow the updated set.
 
@@ -216,14 +218,49 @@ An object is the application payload plus a fabric header on a datagram and on t
 | `kDatagram` | 0 | One unreliable datagram. The header is 22 bytes |
 | `kExistingStream` | 1 | Bytes on a stream that already started. No header is written |
 | `kNewStream` | 2 | First bytes of a new unidirectional stream. The header is 27 bytes |
+| `kControlSignaling` | 3 | First bytes of a node channel stream. The header is 19 bytes |
+| `kFetchNewStream` | 4 | First bytes of a node channel stream. The header is 19 bytes |
+| `kFetchExistingStream` | 5 | First bytes of a node channel stream. The header is 19 bytes |
+| `kAppData` | 6 | First bytes of a node channel stream. The header is 19 bytes. The application signals its own data type inside the stream |
 
-`kControlSignaling`, `kFetchNewStream`, and `kFetchExistingStream` are enumerators and are not sent.
+Types 3 through 6 are channel types. They appear only at the start of a [node channel](#node-channels) stream and are never sent as a datagram. A datagram with a channel type is dropped.
 
 `ttl` is milliseconds and is carried on a new stream. `priority` is the QUIC priority of a stream this node opens.
 
 On fan-out of a datagram or a new stream, the SNS id at byte offset 2 is replaced with the egress SNS id. The rest of the datagram, and the rest of a stream, is copied through. The local subscriber receives the payload with the fabric header removed. Local delivery matches the scope and full-name hash in the header against this node's own subscribe.
 
 A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. The node gives each ingress stream a local stream id, unique across all peering sessions, and passes that id instead of the QUIC stream id. `OnPeerStreamClosed` follows with the same id when that stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
+
+## Node channels
+
+A node channel is a node-to-node unidirectional channel. It is one QUIC stream from the origin node to one target node, which can be any node reachable in the moq-fabric. Applications use channels to set up control or data forwarding to a specific node. A channel has no scope ID, full-name hash, group, or subgroup, and no subscribe or announcement creates it.
+
+The origin builds the channel like a new object stream with a one-node SNS:
+
+1. It selects the session that path selection chose for the target node. A target with no path, or the origin itself, is refused.
+2. It advertises an SNS on that session whose only node is the target. Channels to the same target on the same session share that SNS id. The SNS is advertised again each time a channel is created.
+3. It opens a unidirectional stream at the channel priority and writes the [channel header](#data-header). Application bytes follow with no further framing.
+
+Each relay handles the stream as an ingress stream on that SNS. It maps the SNS to an egress SNS toward the target, replaces the SNS id at byte offset 2, and opens the egress stream at the priority in the header. The target finds itself in the SNS and delivers the bytes, without the header, through `OnPeerChannelData`. It includes the source node from the header and a local channel id. No local subscribe is checked. Bytes that arrive before their SNS are held as for any object.
+
+A channel is closed in these ways:
+
+| Event | On the wire | Reported to |
+| --- | --- | --- |
+| Origin closes the channel | FIN, or `RESET_STREAM` when the origin resets it. Each relay passes it to the egress stream | Target, through `OnPeerChannelClosed`. `reset` is false only for a FIN |
+| Target closes the channel | `STOP_SENDING` on the target's ingress stream. Each relay resets its egress stream and sends `STOP_SENDING` on the matching ingress stream | Origin, which resets the stream and reports `OnPeerChannelClosed` with `reset` true |
+| A relay loses the session toward the target | `STOP_SENDING` toward the origin | Origin |
+| A relay loses the session from the origin | `RESET_STREAM` toward the target | Target |
+| The origin loses the session carrying the channel | None | Origin |
+| Bytes miss the TTL | `RESET_STREAM` from the origin | Origin and target |
+
+To pass a stop back to the origin, a relay remembers, for each forwarded channel stream, the ingress session and stream that feed each egress stream. Track streams are not stopped this way.
+
+The origin enforces the TTL. Each block of bytes the application queues, and the channel header, must be transmitted at least once within `ttl` milliseconds. Relays carry `ttl` in the header and do not enforce it. A TTL of 0 has no limit.
+
+When the last channel to a target on a session closes, the origin keeps that SNS for 10 seconds before it withdraws it. The final bytes and FIN of a short channel would otherwise race the withdrawal on the control stream, and the next hop would hold bytes for an SNS it no longer has. A new channel within that time reuses the SNS.
+
+When path selection moves the target to another session, open channels stay on their stream until they close. New channels use the new session.
 
 ## Messages
 
@@ -418,11 +455,26 @@ DATA_NEW_STREAM {
 
 Later objects on that stream are payload bytes only.
 
+```text
+DATA_NODE_CHANNEL {
+    header_len(1) = 19,
+    type(1),                   // 3, 4, 5, or 6: the channel data type
+    sns_id(4),                 // one-node SNS naming the target
+    source_node_id(8),         // node that created the channel
+    priority(1),
+    ttl(4),                    // milliseconds, enforced by the origin only
+    payload(...),              // channel bytes, possibly empty at first
+}
+```
+
+Later bytes on a channel stream are payload only. A receiver that reads `header_len` below 19 for a channel type rejects the header.
+
 | Data type | Header bytes |
 | --- | --- |
 | Datagram | 22 |
 | New stream | 27, once, at the start of the stream |
 | Existing stream | 0 |
+| Node channel | 19, once, at the start of the stream |
 
 ## Connection establishment
 

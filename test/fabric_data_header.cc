@@ -55,6 +55,44 @@ TEST_CASE("Serialize Data Header new stream")
     CHECK_EQ(data_header.ttl, decoded.ttl);
 }
 
+TEST_CASE("Serialize Data Header node channel")
+{
+    for (const auto type :
+         { DataType::kAppData, DataType::kControlSignaling, DataType::kFetchNewStream, DataType::kFetchExistingStream }) {
+        DataHeader data_header;
+        data_header.type = type;
+        data_header.sns_id = 0x1234;
+        data_header.source_node_id = 0x0102030405060708;
+        data_header.priority = 7;
+        data_header.ttl = 250;
+
+        auto net_data = data_header.Serialize();
+
+        CHECK_EQ(net_data.size(), kChannelHeaderSize);
+        CHECK_EQ(net_data[0], kChannelHeaderSize);
+
+        DataHeader decoded(net_data);
+
+        CHECK_EQ(decoded.type, type);
+        CHECK_EQ(decoded.sns_id, data_header.sns_id);
+        CHECK_EQ(decoded.source_node_id, data_header.source_node_id);
+        CHECK_EQ(decoded.priority, data_header.priority);
+        CHECK_EQ(decoded.ttl, data_header.ttl);
+    }
+}
+
+TEST_CASE("A short node channel header is rejected")
+{
+    DataHeader data_header;
+    data_header.type = DataType::kAppData;
+    auto net_data = data_header.Serialize();
+    net_data[0] = 6;
+    net_data.resize(6);
+
+    DataHeader decoded;
+    CHECK_THROWS(decoded.Deserialize(net_data));
+}
+
 TEST_CASE("Serialize Data Header existing stream")
 {
     std::string test_data = "This is a test data payload";

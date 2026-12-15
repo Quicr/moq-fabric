@@ -5,6 +5,8 @@
 #include <moq/fabric/types.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -71,15 +73,16 @@ namespace moq::fabric {
         void UpdateSubscribe(const TrackName& name, const SubscribeParams& params);
         void Unsubscribe(TrackKey track);
 
-        enum class NodeChannelStatus : uint8_t
-        {
-            kOk = 0,
-            kErrorExists,
-        };
+        NodeChannelResult CreateNodeChannel(NodeIdValueType node_id, DataType type, uint8_t priority, uint32_t ttl_ms);
+        NodeChannelStatus CloseNodeChannel(std::uint64_t channel_id, bool reset);
+        NodeChannelStatus SendToNodeChannel(std::uint64_t channel_id, std::shared_ptr<const std::vector<uint8_t>> data);
 
-        NodeChannelStatus CreateNodeChannel(NodeIdValueType node_id);
-        NodeChannelStatus CloseNodeChannel(NodeIdValueType node_id);
-        NodeChannelStatus SendToNodeChannel(NodeIdValueType node_id, std::span<const uint8_t> data);
+        /// The peer sent STOP_SENDING for a stream this node opened toward it.
+        void EgressStopped(PeerSessionId peer_session_id, uint64_t stream_id);
+
+        /// How long a node channel SNS stays advertised after its last channel closes. Bytes of a
+        /// short channel can arrive after the withdraw would, and the next hop would hold them.
+        static constexpr std::chrono::seconds kChannelSnsLinger{ 10 };
 
         std::set<NodeIdValueType> GetOriginNodeId(FullName full_name);
 
@@ -91,7 +94,11 @@ namespace moq::fabric {
         /// No stream from the peer uses this SNS any more. Drops the SNS if the peer has withdrawn it.
         void SnsUnused(PeerSessionId peer_session_id, SubscribeNodeSetId sns);
 
-        void CloseStream(PeerSessionId peer_session_id, SubscribeNodeSetId sns, uint64_t stream_id, StreamClose flag);
+        void CloseStream(PeerSessionId peer_session_id,
+                         SubscribeNodeSetId sns,
+                         uint64_t stream_id,
+                         StreamClose flag,
+                         bool channel = false);
 
         void EndSubgroup(TrackKey track, uint64_t group_id, uint64_t subgroup_id, bool reset = false);
 
@@ -147,10 +154,17 @@ namespace moq::fabric {
         };
 
         std::vector<LocatedPeer> LocatePeers(const std::string& host, std::uint16_t port);
+        /**
+         * @brief Sessions an admin call on host:port acts on.
+         * @details Sessions whose address matches the port exactly, dialed or accepted. Without one,
+         *      every session accepted from that host, since an accepted session's port is the
+         *      dialer's source port and not the port the admin call names.
+         */
+        std::vector<LocatedPeer> AdminTargets(const std::string& host, std::uint16_t port);
         void RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase);
         void ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key);
         void DialAfterInboundLoss(const std::string& remote_host);
-        void EraseRedial(const std::string& host);
+        void EraseRedial(const std::string& host, std::uint16_t port);
         static std::string PeerAddressText(const std::string& host, std::uint16_t port);
 
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
@@ -201,6 +215,63 @@ namespace moq::fabric {
         /// Tell the delegate that streams delivered from a purged session will not close on their own.
         void ClosePurgedStreams(const ForwardingBase::SessionPurge& purged);
 
+        /// One node channel this node created.
+        struct NodeChannel
+        {
+            /// Stream bytes, header included, that must be transmitted by `deadline`.
+            struct Unsent
+            {
+                std::uint64_t end_offset{ 0 };
+                std::chrono::steady_clock::time_point deadline;
+            };
+
+            NodeIdValueType node_id{ 0 };
+            uint8_t priority{ 0 };
+            uint32_t ttl_ms{ 0 };
+            std::shared_ptr<PeerSession> session;
+            PeerSessionId session_id{ 0 };
+            /// Null until CreateStream finishes on the connection thread.
+            std::shared_ptr<QuicStream> stream;
+            /// Bytes from SendToNodeChannel before the stream was opened.
+            std::vector<std::shared_ptr<const std::vector<uint8_t>>> pending;
+            /// CloseNodeChannel ran while the stream was opening.
+            bool closing{ false };
+            bool reset{ false };
+            std::uint64_t queued_bytes{ 0 };
+            std::deque<Unsent> unsent;
+        };
+
+        /// Node channel SNS on one session, shared by the channels to one node.
+        struct ChannelSnsUse
+        {
+            std::weak_ptr<PeerSession> session;
+            std::size_t channels{ 0 };
+            std::chrono::steady_clock::time_point idle_since;
+        };
+
+        /// A channel that is gone. The delegate is told when `notify` is set.
+        struct ClosedChannel
+        {
+            std::uint64_t channel_id{ 0 };
+            NodeIdValueType node_id{ 0 };
+            bool notify{ false };
+        };
+
+        void OpenChannelStream(std::uint64_t channel_id,
+                               const std::shared_ptr<PeerSession>& session,
+                               std::shared_ptr<std::vector<uint8_t>> header);
+        /// Caller holds channel_mutex_. Drops the channel and its use of the SNS.
+        void EraseChannel(std::map<std::uint64_t, NodeChannel>::iterator it);
+        void NotifyChannelsClosed(const std::vector<ClosedChannel>& closed);
+        /// Reset channels this node created on a session that went away, and close the other side of
+        /// channel hops forwarded through it.
+        void CloseSessionChannels(PeerSessionId session_id,
+                                  const std::shared_ptr<PeerSession>& session,
+                                  const ForwardingBase::SessionPurge& purged);
+        /// Withdraw node channel SNS entries idle past kChannelSnsLinger.
+        void ExpireChannelSns(std::chrono::steady_clock::time_point now);
+        void ChannelTtlThread();
+
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 
         std::atomic<bool> stop_{ false };
@@ -239,8 +310,16 @@ namespace moq::fabric {
         // Parentheses stop a Windows max macro from rewriting this call.
         PeerSessionId next_placeholder_{ (std::numeric_limits<PeerSessionId>::max)() };
 
+        /// Guards channels_ and channel_sns_. Take info_base_->mutex_ first when both are held.
+        /// Not held across a call that waits on a packet thread.
+        std::mutex channel_mutex_;
+        std::condition_variable channel_cv_;
+        std::map<std::uint64_t, NodeChannel> channels_;
+        std::map<std::pair<PeerSessionId, NodeIdValueType>, ChannelSnsUse> channel_sns_;
+
         std::shared_ptr<QuicEndpoint> server_endpoint_;
         std::thread check_thr_;
+        std::thread channel_ttl_thr_;
     };
 
 } // namespace moq::fabric
