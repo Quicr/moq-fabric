@@ -1713,13 +1713,26 @@ TEST_CASE("Five relays in a full mesh deliver every track to every node")
         }
     }
 
+    // The publisher answers each subscribe with one datagram, which QUIC does not retransmit.
+    // Resend until it arrives so a single lost datagram does not fail the test.
+    const auto wait_resending = [&](int subscriber, int publisher, TrackId hash) {
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        while (!relays[subscriber]->WaitPayload(hash, std::chrono::milliseconds(250))) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            relays[publisher]->Send(hash, DataType::kDatagram, 1, Bytes("from-mesh-" + std::to_string(publisher)));
+        }
+        return true;
+    };
+
     for (int i = 0; i < kRelays; ++i) {
         for (int j = 0; j < kRelays; ++j) {
             if (i == j) {
                 continue;
             }
             const auto hash = PeerManager::HashTrack(tracks[j]);
-            REQUIRE_MESSAGE(relays[i]->WaitPayload(hash, kWait), "mesh-" << i << " did not receive mesh-" << j);
+            REQUIRE_MESSAGE(wait_resending(i, j, hash), "mesh-" << i << " did not receive mesh-" << j);
             CHECK(BytesAsText(relays[i]->Payload(hash)) == "from-mesh-" + std::to_string(j));
         }
     }
