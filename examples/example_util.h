@@ -16,6 +16,7 @@ namespace moq::fabric::examples {
         kRelay,
         kProducer,
         kSubscriber,
+        kPeer,
     };
 
     struct CommonOptions
@@ -37,6 +38,9 @@ namespace moq::fabric::examples {
         std::uint64_t scope_id{ 0 };
         int interval_ms{ 1000 };
         std::string payload{ "hello" };
+        std::string remote;
+        std::uint64_t remote_id{ 0 };
+        std::uint32_t ttl_ms{ 0 };
     };
 
     ExampleOptions ParseArgs(ExampleKind kind, int argc, char** argv);

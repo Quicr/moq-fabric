@@ -9,7 +9,7 @@ C++ library for a Media Over QUIC relay fabric. Relays use it to peer with each 
 ## Documentation
 
 - [API](docs/api.md) — `PeerManager`, `Delegate`, peer admin, and session stats
-- [Examples](docs/examples.md) — `moq_fabric_relay`, `moq_fabric_producer`, and `moq_fabric_subscriber`, and how each one uses the API
+- [Examples](docs/examples.md) — `moq_fabric_relay`, `moq_fabric_producer`, `moq_fabric_subscriber`, and `moq_fabric_peer`, and how each one uses the API
 - [Fabric protocol](docs/relay-protocol.md) — relay-to-relay wire protocol
 
 ## API
@@ -59,6 +59,14 @@ cmake --build build --target moq_fabric_relay moq_fabric_producer moq_fabric_sub
 ./build/examples/moq_fabric_relay --cert build/server-cert.pem --key build/server-key.pem --listen 33434
 ./build/examples/moq_fabric_producer --cert build/server-cert.pem --key build/server-key.pem --peer 127.0.0.1:33434
 ./build/examples/moq_fabric_subscriber --cert build/server-cert.pem --key build/server-key.pem --peer 127.0.0.1:33434
+```
+
+Two runs of `moq_fabric_peer` exchange lines both ways over node channels. Bob opens a channel to alice, and alice opens one back:
+
+```sh
+cmake --build build --target moq_fabric_peer
+./build/examples/moq_fabric_peer --cert build/server-cert.pem --key build/server-key.pem --node-id alice --listen 33460
+./build/examples/moq_fabric_peer --cert build/server-cert.pem --key build/server-key.pem --node-id bob --listen 33461 --peer 127.0.0.1:33460 --remote alice
 ```
 
 `make cert` writes a self-signed P-256 certificate signed with SHA-256 under `build/`. The examples read those files, check validity, key strength, and signature, and accept the self-signed pair for local use. Certificate bytes stay out of source.
