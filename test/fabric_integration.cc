@@ -1017,8 +1017,21 @@ namespace {
         left.Subscribe(right_track);
         right.Subscribe(left_track);
 
-        REQUIRE_MESSAGE(left.WaitPayload(right_hash, kWait), "timed out waiting for the right-hand object");
-        REQUIRE_MESSAGE(right.WaitPayload(left_hash, kWait), "timed out waiting for the left-hand object");
+        // The publisher sends one datagram from OnPeerSubscribe. A relay drops it when it arrives
+        // before the SNS that tells the relay where to send it, so send it again until it arrives.
+        const auto deliver = [](Relay& sender, Relay& receiver, const TrackName& track, const std::vector<uint8_t>& payload) {
+            const auto id = IdOf(track);
+            const auto deadline = std::chrono::steady_clock::now() + kWait;
+            for (std::uint64_t group = 2; !receiver.WaitPayload(id, std::chrono::milliseconds(500)); ++group) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                sender.Send(id, DataType::kDatagram, group, payload);
+            }
+            return true;
+        };
+        REQUIRE_MESSAGE(deliver(right, left, right_track, right_payload), "timed out waiting for the right-hand object");
+        REQUIRE_MESSAGE(deliver(left, right, left_track, left_payload), "timed out waiting for the left-hand object");
 
         CHECK(BytesAsText(left.Payload(right_hash)) == BytesAsText(right_payload));
         CHECK(BytesAsText(right.Payload(left_hash)) == BytesAsText(left_payload));
@@ -2216,7 +2229,9 @@ TEST_CASE("Scopes that publish the same name reach only their own subscribers")
 TEST_CASE("A local announce reports only subscribes in its own scope")
 {
     // The subscribe arrives first. Each later announce reports the stored subscribes it matches
-    // by namespace prefix, on the calling thread, before Announce returns.
+    // by namespace prefix. Subscribe callbacks run in order on one thread at a time, so when the
+    // network thread is still reporting the first subscribe, it also reports the announce's after
+    // Announce returns.
     const TestIdentity identity;
     Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
     Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
@@ -2227,11 +2242,13 @@ TEST_CASE("A local announce reports only subscribes in its own scope")
     const auto reported = publisher.SubscribeCount(id_1);
 
     publisher.PublishNamespace(MakeTrack("a", "", 2));
-    CHECK_EQ(publisher.SubscribeCount(id_1), reported);
-    CHECK_EQ(publisher.SubscribeCount(TrackId{ ScopeId{ 2 }, id_1.hash }), 0);
-
     publisher.PublishNamespace(MakeTrack("a", "", 1));
+
+    // The scope 1 report comes after any scope 2 report, so once it is in, a wrong one would be too.
+    CHECK_MESSAGE(publisher.WaitSubscribeCount(id_1, reported + 1, kWait),
+                  "the scope 1 announce did not report the stored subscribe");
     CHECK_EQ(publisher.SubscribeCount(id_1), reported + 1);
+    CHECK_EQ(publisher.SubscribeCount(TrackId{ ScopeId{ 2 }, id_1.hash }), 0);
 }
 
 TEST_CASE("Namespaces with the same tuples in two scopes are separate")
