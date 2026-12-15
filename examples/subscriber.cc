@@ -33,8 +33,7 @@ namespace {
               "track {} {}", withdrawn ? "withdrawn" : "announced", moq::fabric::examples::FormatTrack(name));
         }
 
-        void OnPeerData(std::uint64_t,
-                        moq::fabric::ScopeId scope_id,
+        void OnPeerData(moq::fabric::ScopeId scope_id,
                         std::uint64_t track_hash,
                         bool,
                         std::optional<std::uint64_t>,

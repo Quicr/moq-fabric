@@ -63,7 +63,8 @@ namespace moq::fabric {
                              std::shared_ptr<const std::vector<uint8_t>> data,
                              uint64_t data_offset,
                              SendFlags eflags,
-                             int open_attempts = 0);
+                             int open_attempts = 0,
+                             bool egress_retry = false);
 
         void Announce(const TrackName& name, Announcement kind, Encoding encoding, bool withdraw = false);
         void Subscribe(const TrackName& name, const SubscribeParams& params);
@@ -90,11 +91,7 @@ namespace moq::fabric {
         /// No stream from the peer uses this SNS any more. Drops the SNS if the peer has withdrawn it.
         void SnsUnused(PeerSessionId peer_session_id, SubscribeNodeSetId sns);
 
-        void CloseStream(PeerSessionId peer_session_id,
-                         SubscribeNodeSetId sns,
-                         uint64_t stream_id,
-                         TrackKey track,
-                         StreamClose flag);
+        void CloseStream(PeerSessionId peer_session_id, SubscribeNodeSetId sns, uint64_t stream_id, StreamClose flag);
 
         void EndSubgroup(TrackKey track, uint64_t group_id, uint64_t subgroup_id, bool reset = false);
 
@@ -202,7 +199,7 @@ namespace moq::fabric {
 
         static void CloseFibStreams(ForwardingBase::FibEntry& entry);
         /// Tell the delegate that streams delivered from a purged session will not close on their own.
-        void ClosePurgedStreams(PeerSessionId session_id, const ForwardingBase::SessionPurge& purged);
+        void ClosePurgedStreams(const ForwardingBase::SessionPurge& purged);
 
         Delegate* LoadDelegate() const { return delegate_.load(std::memory_order_acquire); }
 

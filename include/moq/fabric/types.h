@@ -203,15 +203,14 @@ namespace moq::fabric {
         }
 
         /// Object bytes from a peer for a name this node subscribed to.
-        /// `session_id` is the ingress peering session. A QUIC stream id is unique only on that session.
-        virtual void OnPeerData(std::uint64_t session_id,
-                                ScopeId scope_id,
+        /// `stream_id` is assigned by this node and is unique across all peering sessions. It is not
+        /// the peer's QUIC stream id.
+        virtual void OnPeerData(ScopeId scope_id,
                                 std::uint64_t track_hash,
                                 bool is_new_stream,
                                 std::optional<std::uint64_t> stream_id,
                                 std::shared_ptr<const std::vector<uint8_t>> data)
         {
-            (void)session_id;
             (void)scope_id;
             (void)track_hash;
             (void)is_new_stream;
@@ -219,16 +218,10 @@ namespace moq::fabric {
             (void)data;
         }
 
-        /// The peer closed the stream that was carrying objects for a track.
-        /// `session_id` is the ingress peering session. A purged session reports `reset` because the
-        /// QUIC stream will not close on its own.
-        virtual void OnPeerStreamClosed(std::uint64_t session_id,
-                                        ScopeId scope_id,
-                                        std::uint64_t track_hash,
-                                        std::uint64_t stream_id,
-                                        bool reset)
+        /// The stream that was carrying objects for a track closed. `stream_id` is the value given to
+        /// `OnPeerData`. A purged session reports `reset` because the QUIC stream will not close on its own.
+        virtual void OnPeerStreamClosed(ScopeId scope_id, std::uint64_t track_hash, std::uint64_t stream_id, bool reset)
         {
-            (void)session_id;
             (void)scope_id;
             (void)track_hash;
             (void)stream_id;

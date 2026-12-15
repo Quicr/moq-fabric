@@ -13,12 +13,11 @@ using moq::fabric::NameSpace;
 std::vector<FullName>
 GenerateFullTrackNames(int count)
 {
-    std::srand(std::time({}));
     std::vector<FullName> full_names;
 
+    // Names must be distinct. The tests count one prefix entry per name.
     for (int i = 0; i < count; i++) {
-        const int rvalue = std::rand();
-        const auto name = std::to_string(rvalue);
+        const auto name = std::to_string(i);
         full_names.push_back({ NameSpace{ "first"s, "second"s, "third"s, "final namespace tuple"s, "r=" + name },
                                { name.begin(), name.end() } });
     }
@@ -296,24 +295,40 @@ TEST_CASE("Purged session reports streams delivered locally")
 
     const TrackKey first{ ScopeId{}, 100 };
     const TrackKey second{ ScopeId{ 4 }, 200 };
-    CHECK(base.NoteLocalStream(1, 91, first));
-    CHECK(base.NoteLocalStream(1, 91, first));
-    CHECK(base.NoteLocalStream(1, 92, first));
-    CHECK(base.NoteLocalStream(2, 91, second));
-    CHECK_FALSE(base.NoteLocalStream(3, 5, TrackKey{ ScopeId{}, 300 }));
+    const auto s1_91 = base.NextLocalStreamId();
+    const auto s1_92 = base.NextLocalStreamId();
+    const auto s2_91 = base.NextLocalStreamId();
+    CHECK(s1_91 != s1_92);
+    CHECK(s1_91 != s2_91);
+    CHECK(s1_92 != s2_91);
 
-    base.ForgetLocalStream(1, 92);
+    CHECK(base.NoteLocalStream(1, 91, first, s1_91));
+    CHECK(base.NoteLocalStream(1, 92, first, s1_92));
+    CHECK(base.NoteLocalStream(2, 91, second, s2_91));
+    CHECK_FALSE(base.NoteLocalStream(3, 5, TrackKey{ ScopeId{}, 300 }, base.NextLocalStreamId()));
+    CHECK_FALSE(base.LocalStreamId(3, 5).has_value());
+
+    // The same QUIC stream id on two sessions maps to two local ids.
+    CHECK(base.LocalStreamId(1, 91) == s1_91);
+    CHECK(base.LocalStreamId(2, 91) == s2_91);
+
+    const auto forgotten = base.ForgetLocalStream(1, 92);
+    REQUIRE(forgotten.has_value());
+    CHECK(forgotten->local_stream_id == s1_92);
+    CHECK(forgotten->track == first);
+    CHECK_FALSE(base.ForgetLocalStream(1, 92).has_value());
+    CHECK_FALSE(base.LocalStreamId(1, 92).has_value());
 
     const auto purged = base.PurgePeerSessionInfo(1);
     REQUIRE(purged.streams.size() == 1);
-    CHECK(purged.streams[0].stream_id == 91);
+    CHECK(purged.streams[0].local_stream_id == s1_91);
     CHECK(purged.streams[0].track == first);
     CHECK(base.peer_fib_.find({ 1, 7 }) == base.peer_fib_.end());
     CHECK(base.PurgePeerSessionInfo(1).streams.empty());
 
     const auto other = base.PurgePeerSessionInfo(2);
     REQUIRE(other.streams.size() == 1);
-    CHECK(other.streams[0].stream_id == 91);
+    CHECK(other.streams[0].local_stream_id == s2_91);
     CHECK(other.streams[0].track == second);
 }
 

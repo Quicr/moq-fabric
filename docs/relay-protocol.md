@@ -52,6 +52,7 @@ QUIC connections use the ALPN `moq-fabric-xx`. `xx` goes up by one with each cha
 | --- | --- |
 | `moq-fabric` | Releases through 0.1.4 |
 | `moq-fabric-01` | Adds the scope ID to `SUBSCRIBE_INFO`, `ANNOUNCE_INFO`, and the data headers |
+| `moq-fabric-02` | Release 0.3.0. Message layouts are unchanged. Keeps 0.3.0 relays from peering with 0.2.x relays |
 
 Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
 
@@ -222,7 +223,7 @@ An object is the application payload plus a fabric header on a datagram and on t
 
 On fan-out of a datagram or a new stream, the SNS id at byte offset 2 is replaced with the egress SNS id. The rest of the datagram, and the rest of a stream, is copied through. The local subscriber receives the payload with the fabric header removed. Local delivery matches the scope and full-name hash in the header against this node's own subscribe.
 
-A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. `session_id` is the ingress peering session, and the stream id is unique only there. `OnPeerStreamClosed` follows when that stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
+A datagram is delivered with `is_new_stream` false and no stream id. The first object on a QUIC stream is delivered with `is_new_stream` true. The node gives each ingress stream a local stream id, unique across all peering sessions, and passes that id instead of the QUIC stream id. `OnPeerStreamClosed` follows with the same id when that stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
 
 ## Messages
 
@@ -429,7 +430,7 @@ Later objects on that stream are payload bytes only.
 sequenceDiagram
     participant A as Dialer
     participant B as Acceptor
-    A->>B: QUIC handshake, ALPN moq-fabric-01
+    A->>B: QUIC handshake, ALPN moq-fabric-02
     A->>B: Open bidirectional stream
     A->>B: CONNECT(mode=Both, node=A, path=[])
     B->>A: CONNECT_RESPONSE(code=0, node=B, path=[])

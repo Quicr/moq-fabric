@@ -195,8 +195,8 @@ namespace moq::fabric {
 
         if (auto streams = local_streams_.find(peer_session_id); streams != local_streams_.end()) {
             result.streams.reserve(streams->second.size());
-            for (const auto& [stream_id, track] : streams->second) {
-                result.streams.push_back(DeliveredStream{ track, stream_id });
+            for (const auto& [_, stream] : streams->second) {
+                result.streams.push_back(stream);
             }
             local_streams_.erase(streams);
         }
@@ -204,7 +204,16 @@ namespace moq::fabric {
         return result;
     }
 
-    bool ForwardingBase::NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, TrackKey track)
+    std::uint64_t ForwardingBase::NextLocalStreamId()
+    {
+        std::lock_guard _(mutex_);
+        return next_local_stream_id_++;
+    }
+
+    bool ForwardingBase::NoteLocalStream(PeerSessionId session_id,
+                                         std::uint64_t stream_id,
+                                         TrackKey track,
+                                         std::uint64_t local_stream_id)
     {
         std::lock_guard _(mutex_);
 
@@ -221,21 +230,43 @@ namespace moq::fabric {
             return false;
         }
 
-        local_streams_[session_id][stream_id] = track;
+        local_streams_[session_id][stream_id] = DeliveredStream{ track, local_stream_id };
         return true;
     }
 
-    void ForwardingBase::ForgetLocalStream(PeerSessionId session_id, std::uint64_t stream_id)
+    std::optional<std::uint64_t> ForwardingBase::LocalStreamId(PeerSessionId session_id,
+                                                               std::uint64_t stream_id) const
+    {
+        std::lock_guard _(mutex_);
+        const auto streams = local_streams_.find(session_id);
+        if (streams == local_streams_.end()) {
+            return std::nullopt;
+        }
+        const auto it = streams->second.find(stream_id);
+        if (it == streams->second.end()) {
+            return std::nullopt;
+        }
+        return it->second.local_stream_id;
+    }
+
+    std::optional<ForwardingBase::DeliveredStream> ForwardingBase::ForgetLocalStream(PeerSessionId session_id,
+                                                                                     std::uint64_t stream_id)
     {
         std::lock_guard _(mutex_);
         auto streams = local_streams_.find(session_id);
         if (streams == local_streams_.end()) {
-            return;
+            return std::nullopt;
         }
-        streams->second.erase(stream_id);
+        const auto it = streams->second.find(stream_id);
+        if (it == streams->second.end()) {
+            return std::nullopt;
+        }
+        const auto stream = it->second;
+        streams->second.erase(it);
         if (streams->second.empty()) {
             local_streams_.erase(streams);
         }
+        return stream;
     }
 
     bool ForwardingBase::HasSubscribers(const SubscribeInfo& subscribe_info)
