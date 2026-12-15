@@ -1033,6 +1033,37 @@ namespace moq::fabric {
         return info_base_->GetAnnounceIds(full_name.scope_id, full_name.name_space, full_name.name, false);
     }
 
+    std::vector<NodeIdValueType> Engine::OriginNodes(const TrackName& name)
+    {
+        const auto collect = [this](const std::set<NodeIdValueType>& ids) {
+            std::vector<NodeIdValueType> out;
+            for (const auto id : ids) {
+                if (id != node_info_.id) {
+                    out.push_back(id);
+                }
+            }
+            return out;
+        };
+
+        if (!name.name.empty()) {
+            auto track = collect(
+              info_base_->GetAnnounceIds(name.scope_id, ToNamespace(name.name_space), name.name, true));
+            if (!track.empty()) {
+                return track;
+            }
+        }
+
+        // A namespace announce is stored under the namespace with an empty track name.
+        for (auto size = name.name_space.size(); size > 0; --size) {
+            const std::vector<std::vector<uint8_t>> prefix(name.name_space.begin(), name.name_space.begin() + size);
+            auto covering = collect(info_base_->GetAnnounceIds(name.scope_id, ToNamespace(prefix), {}, true));
+            if (!covering.empty()) {
+                return covering;
+            }
+        }
+        return {};
+    }
+
     void Engine::EndSubgroup(TrackKey track, uint64_t group_id, uint64_t subgroup_id, bool reset)
     {
         std::lock_guard lock(info_base_->mutex_);

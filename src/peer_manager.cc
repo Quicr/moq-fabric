@@ -77,6 +77,11 @@ namespace moq::fabric {
         return impl_->engine.LocalNodeId();
     }
 
+    std::vector<std::uint64_t> PeerManager::OriginNodes(const TrackName& name)
+    {
+        return impl_->engine.OriginNodes(name);
+    }
+
     PeerAdminResult PeerManager::AddPeer(const std::string& host,
                                          std::uint16_t port,
                                          std::optional<std::uint64_t> metric)

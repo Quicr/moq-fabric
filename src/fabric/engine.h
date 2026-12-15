@@ -86,6 +86,9 @@ namespace moq::fabric {
 
         std::set<NodeIdValueType> GetOriginNodeId(FullName full_name);
 
+        /// Other nodes that announced the track, or else the longest namespace announced over it.
+        std::vector<NodeIdValueType> OriginNodes(const TrackName& name);
+
         bool HasSubscribers(TrackKey track) const;
 
         void ForwardingBaseSyncPeer(PeerSession& peer_session);

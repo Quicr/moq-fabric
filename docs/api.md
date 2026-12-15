@@ -336,6 +336,12 @@ When this node announces, every remote subscribe whose namespace is a prefix of 
 
 Peers learn the announcement through `Delegate::OnPeerTrack` or `Delegate::OnPeerNamespace`.
 
+```cpp
+std::vector<std::uint64_t> OriginNodes(const TrackName& name);
+```
+
+`OriginNodes` returns the numeric ids of the other nodes that announced `name` as a track. When none did, it returns the nodes that announced the longest namespace covering it. This node is never included, and the result is empty when no other node announced either. Pass an id to [`CreateNodeChannel`](#node-channels) to reach a publisher directly, for a request that a subscribe does not carry.
+
 ## Subscribes
 
 ```cpp

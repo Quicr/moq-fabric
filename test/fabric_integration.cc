@@ -2303,6 +2303,36 @@ TEST_CASE("Namespaces with the same tuples in two scopes are separate")
     CHECK(subscriber.HasNamespace(room_2));
 }
 
+TEST_CASE("OriginNodes names the publisher of a track or of the namespace over it")
+{
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", publisher.port() } }, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+    const std::vector<std::uint64_t> expected{ publisher.node().LocalNodeId() };
+
+    const auto track = MakeTrack("live", "video");
+    publisher.Publish(track, Bytes("x"));
+    auto namespaced = MakeTrack("room", "");
+    publisher.PublishNamespace(namespaced);
+    auto under = namespaced;
+    under.name_space.push_back(Bytes("alice"));
+    under.name = Bytes("audio");
+
+    const auto deadline = std::chrono::steady_clock::now() + kWait;
+    while (std::chrono::steady_clock::now() < deadline &&
+           (subscriber.node().OriginNodes(track) != expected || subscriber.node().OriginNodes(under) != expected)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(subscriber.node().OriginNodes(track) == expected);
+    CHECK(subscriber.node().OriginNodes(under) == expected);
+    CHECK(via.node().OriginNodes(track) == expected);
+
+    CHECK(publisher.node().OriginNodes(track).empty());
+    CHECK(subscriber.node().OriginNodes(MakeTrack("live", "audio")).empty());
+    CHECK(subscriber.node().OriginNodes(MakeTrack("room", "video", 1)).empty());
+}
+
 TEST_CASE("A relay drops a peer that answers CONNECT with an error")
 {
     const TestIdentity identity;
