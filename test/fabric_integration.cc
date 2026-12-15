@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -452,6 +453,13 @@ namespace {
             node_->Subscribe(name, params);
         }
 
+        /// Runs inside OnPeerData, on the network thread of the session that delivered the object.
+        void OnData(std::function<void(std::uint64_t track_hash)> hook)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.on_data = std::move(hook);
+        }
+
         int PeersDown()
         {
             std::lock_guard lock(app_.mu);
@@ -554,6 +562,14 @@ namespace {
         }
 
         void Unsubscribe(TrackId track) { node_->Unsubscribe(track.scope, track.hash); }
+
+        bool HasSubscribers(TrackId track) const { return node_->HasSubscribers(track.scope, track.hash); }
+
+        /// Runs inside OnPeerSubscribe and OnPeerUnsubscribe. Set it before the peers connect.
+        void OnSubscribeChange(std::function<void(bool subscribed)> hook)
+        {
+            app_.on_subscribe_change = std::move(hook);
+        }
 
         std::uint64_t SubscribeTracks(const std::string& contact)
         {
@@ -693,12 +709,14 @@ namespace {
             std::condition_variable cv;
             int peers_up{ 0 };
             int peers_down{ 0 };
+            std::function<void(bool)> on_subscribe_change;
             std::map<TrackId, std::vector<uint8_t>> published;
             std::map<TrackId, std::vector<uint8_t>> received;
             std::map<TrackId, std::vector<std::vector<uint8_t>>> history;
             std::vector<TrackName> tracks;
             std::vector<TrackName> namespaces;
             std::map<TrackId, int> subscribes;
+            std::function<void(std::uint64_t)> on_data;
             std::atomic<bool> subscribe_on_track{ false };
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
@@ -761,8 +779,18 @@ namespace {
                 cv.notify_all();
             }
 
+            void OnPeerUnsubscribe(ScopeId, std::uint64_t, bool) override
+            {
+                if (on_subscribe_change) {
+                    on_subscribe_change(false);
+                }
+            }
+
             void OnPeerSubscribe(const TrackName& name, std::uint64_t track_hash, const SubscribeParams&) override
             {
+                if (on_subscribe_change) {
+                    on_subscribe_change(true);
+                }
                 const TrackId track{ name.scope_id, track_hash };
                 std::vector<uint8_t> payload;
                 bool send = false;
@@ -828,13 +856,18 @@ namespace {
                 if (!data) {
                     return;
                 }
+                std::function<void(std::uint64_t)> hook;
                 {
                     std::lock_guard lock(mu);
                     const TrackId track{ scope_id, track_hash };
                     received[track] = *data;
                     history[track].push_back(*data);
+                    hook = on_data;
                 }
                 cv.notify_all();
+                if (hook) {
+                    hook(track_hash);
+                }
             }
         };
 
@@ -1030,6 +1063,14 @@ namespace {
         std::shared_ptr<QuicEndpoint> endpoint_;
     };
 
+    /// Returns once `to` has handled everything `from` sent before on their control stream.
+    void SyncControl(Relay& from, Relay& to, std::string_view marker)
+    {
+        const auto track = MakeTrack("sync", marker);
+        from.Publish(track, Bytes(marker));
+        REQUIRE(to.WaitTrack(track, kWait));
+    }
+
 } // namespace
 
 TEST_CASE("Two relays exchange publish, subscribe, and data")
@@ -1093,6 +1134,130 @@ TEST_CASE("Dropping the via relay does not crash the edges")
 
     REQUIRE_MESSAGE(left.WaitPeersDown(left_down + 1, kWait), "left did not observe the via disconnect");
     REQUIRE_MESSAGE(right.WaitPeersDown(right_down + 1, kWait), "right did not observe the via disconnect");
+}
+
+TEST_CASE("Another thread can call the peer manager during a subscribe callback")
+{
+    // An application often takes one lock in its callbacks and around its calls to the peer manager.
+    // Such a call must return while a callback runs, or the two threads wait for each other.
+    const TestIdentity identity;
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    std::promise<bool> subscribed;
+    std::promise<bool> unsubscribed;
+    std::vector<std::future<bool>> calls;
+    std::atomic<int> step{ 0 };
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    publisher.OnSubscribeChange([&](bool subscribe) {
+        if (step != (subscribe ? 0 : 1)) {
+            return;
+        }
+        ++step;
+        calls.push_back(std::async(std::launch::async, [&] { return publisher.HasSubscribers(hash); }));
+        const bool returned = calls.back().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        (subscribe ? subscribed : unsubscribed).set_value(returned);
+    });
+
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    publisher.Publish(track, Bytes("start"));
+    REQUIRE(subscriber.WaitTrack(track, kWait));
+
+    auto during_subscribe = subscribed.get_future();
+    subscriber.Subscribe(track);
+    REQUIRE(during_subscribe.wait_for(kWait) == std::future_status::ready);
+    CHECK_MESSAGE(during_subscribe.get(), "the call waited for OnPeerSubscribe to return");
+
+    auto during_unsubscribe = unsubscribed.get_future();
+    subscriber.Unsubscribe(hash);
+    REQUIRE(during_unsubscribe.wait_for(kWait) == std::future_status::ready);
+    CHECK_MESSAGE(during_unsubscribe.get(), "the call waited for OnPeerUnsubscribe to return");
+}
+
+TEST_CASE("Subscribe callbacks keep the order of the changes")
+{
+    // The publisher has accepted one subscriber and dialed the other, so two threads report to it.
+    const TestIdentity identity;
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto hash = PeerManager::HashTrack(track);
+    std::mutex mutex;
+    std::string order;
+    std::promise<void> held;
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+
+    Relay dialed("edge-dialed", NodeType::kEdge, {}, identity);
+    Relay publisher("edge-pub", NodeType::kEdge, { { "127.0.0.1", dialed.port() } }, identity);
+    publisher.OnSubscribeChange([&](bool subscribe) {
+        std::unique_lock lock(mutex);
+        order += subscribe ? "+" : "-";
+        if (order.size() == 1) {
+            lock.unlock();
+            held.set_value();
+            released.wait_for(kWait);
+            lock.lock();
+            order += "|";
+        }
+    });
+    Relay accepted("edge-accepted", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    publisher.Publish(track, Bytes("start"));
+    REQUIRE(dialed.WaitTrack(track, kWait));
+    REQUIRE(accepted.WaitTrack(track, kWait));
+
+    const auto wait = [](const std::function<bool()>& ready) {
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return ready();
+    };
+
+    // The publisher answers each change with an SNS, so the dialed relay shows when it has handled it.
+    accepted.Subscribe(track);
+    REQUIRE(held.get_future().wait_for(kWait) == std::future_status::ready);
+    dialed.Subscribe(track);
+    CHECK(wait([&] { return dialed.Publishes("edge-pub") == 1; }));
+    dialed.Unsubscribe(hash);
+    CHECK(wait([&] { return dialed.Publishes("edge-pub") == 0; }));
+    release.set_value();
+
+    CHECK(wait([&] {
+        std::lock_guard lock(mutex);
+        return order == "+|+-";
+    }));
+}
+
+TEST_CASE("Another thread can call the peer manager during a subscribe callback from a local announce")
+{
+    // The subscribe arrives first, so the publisher's own announce reports it on the announcing thread.
+    const TestIdentity identity;
+
+    const auto track = MakeTrack("edge-pub", "live");
+    const auto id = IdOf(track);
+    const auto announcing = std::this_thread::get_id();
+    std::atomic<bool> armed{ false };
+    std::promise<bool> reported;
+    std::future<bool> call;
+
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    publisher.OnSubscribeChange([&](bool subscribe) {
+        if (!subscribe || std::this_thread::get_id() != announcing || !armed.exchange(false)) {
+            return;
+        }
+        call = std::async(std::launch::async, [&] { return publisher.HasSubscribers(id); });
+        reported.set_value(call.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    });
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
+    subscriber.Subscribe(track);
+    REQUIRE(publisher.WaitSubscribeCount(id, 1, kWait));
+
+    armed = true;
+    auto during_announce = reported.get_future();
+    publisher.Publish(track, Bytes("start"));
+    REQUIRE(during_announce.wait_for(kWait) == std::future_status::ready);
+    CHECK_MESSAGE(during_announce.get(), "the call waited for the announce's OnPeerSubscribe to return");
 }
 
 TEST_CASE("Three relays with a stub exchange publish, subscribe, and data")
@@ -1244,6 +1409,73 @@ TEST_CASE("An SNS withdrawal that passes the last object does not lose it")
     left.EndGroup(hash, 1);
     CHECK_MESSAGE(right.WaitByteCount(hash, sent + last.size(), kWait), "the last object did not arrive in full");
     CHECK_MESSAGE(right.WaitPublishes("via-mid", right_publishes - 1, kWait), "right kept the withdrawn SNS");
+}
+
+TEST_CASE("A path change while the via opens a stream keeps the group")
+{
+    // left (publisher) <-- via (subscriber) <-- right (subscriber), then right dials left directly.
+    // The via has the first object of a group, and its stream to right is not open yet, when left
+    // takes right out of the SNS. The group must still reach right through the via, and the via must
+    // drop that path when the group ends.
+    const TestIdentity identity;
+
+    bool ends_unopened = false;
+    SUBCASE("the group goes on after the stream is open") {}
+    SUBCASE("the group ends before the stream is open")
+    {
+        ends_unopened = true;
+    }
+
+    const auto track = MakeTrack("edge-left", "live");
+    const auto gate_track = MakeTrack("edge-right", "gate");
+    const auto hash = PeerManager::HashTrack(track);
+    const auto gate_hash = PeerManager::HashTrack(gate_track);
+    std::promise<void> held;
+    std::promise<void> release;
+    std::atomic<bool> once{ false };
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    Exchange(left, track, Bytes("from-left"), right, gate_track, Bytes("from-right"));
+    via.Subscribe(gate_track);
+    via.Subscribe(track);
+    REQUIRE(right.WaitSubscribeCount(gate_hash, 2, kWait));
+    REQUIRE(left.WaitSubscribeCount(hash, 2, kWait));
+    SyncControl(right, via, "gate");
+    SyncControl(left, via, "subscribed");
+    const auto via_tracks = via.SubscribeTracks("edge-right");
+
+    // The via opens streams to right on the thread that delivers right's objects. Hold that thread.
+    via.OnData([&, released = release.get_future().share()](std::uint64_t track_hash) {
+        if (track_hash == gate_hash && !once.exchange(true)) {
+            held.set_value();
+            released.wait_for(kWait);
+        }
+    });
+    right.Send(gate_hash, DataType::kDatagram, 2, Bytes("hold"));
+    REQUIRE(held.get_future().wait_for(kWait) == std::future_status::ready);
+
+    left.Send(hash, DataType::kNewStream, 2, Bytes("g2-a"));
+    REQUIRE(via.WaitBytes(hash, "g2-a", kWait));
+    const auto added = right.Add("127.0.0.1", left.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(left.WaitSubscribeTracks("edge-right", 1, kWait), "left did not move right onto the direct peer");
+    if (ends_unopened) {
+        left.EndGroup(hash, 2);
+    }
+    SyncControl(left, via, "moved");
+    release.set_value();
+
+    if (!ends_unopened) {
+        REQUIRE_MESSAGE(right.WaitBytes(hash, "g2-a", kWait), "the group was lost on the via");
+        left.Send(hash, DataType::kExistingStream, 2, Bytes("g2-b"));
+        REQUIRE_MESSAGE(right.WaitBytes(hash, "g2-b", kWait), "the rest of the group was lost on the via");
+        left.EndGroup(hash, 2);
+    }
+    CHECK_MESSAGE(via.WaitSubscribeTracks("edge-right", via_tracks - 1, kWait),
+                  "the via kept the old path after the group ended");
 }
 
 TEST_CASE("Raising a direct session metric moves the next subgroup onto the via")

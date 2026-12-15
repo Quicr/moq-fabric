@@ -219,7 +219,7 @@ namespace moq::fabric {
           NodeId().Value(subscribe_info.track.source_node_id),
           withdraw);
 
-        std::lock_guard ib_lock(info_base_->mutex_);
+        std::unique_lock ib_lock(info_base_->mutex_);
 
         std::shared_ptr<PeerSession> peer_session;
         if (auto server_it = server_peer_sessions_.find(peer_session_id); server_it != server_peer_sessions_.end()) {
@@ -322,17 +322,18 @@ namespace moq::fabric {
             // A restored session sends the same subscribe again. The record is not new, but the
             // forwarding path is, and the publisher has to start sending onto it.
             if (is_updated || path_ready || live_replay) {
-                if (auto* delegate = LoadDelegate()) {
-                    SPDLOG_LOGGER_DEBUG(LOGGER,
-                                        "Notifying delegate of subscribe fullname: {} new_group_request: {}",
-                                        subscribe_info.details.track_hash.track_fullname_hash,
-                                        subscribe_info.details.new_group_request_id.has_value()
-                                          ? static_cast<std::int64_t>(*subscribe_info.details.new_group_request_id)
-                                          : std::int64_t{ -1 });
-                    delegate->OnPeerSubscribe(ToTrackName(subscribe_info.track),
-                                              subscribe_info.details.track_hash.track_fullname_hash,
-                                              ToParams(subscribe_info));
-                }
+                SPDLOG_LOGGER_DEBUG(LOGGER,
+                                    "Notifying delegate of subscribe fullname: {} new_group_request: {}",
+                                    subscribe_info.details.track_hash.track_fullname_hash,
+                                    subscribe_info.details.new_group_request_id.has_value()
+                                      ? static_cast<std::int64_t>(*subscribe_info.details.new_group_request_id)
+                                      : std::int64_t{ -1 });
+                subscribe_events_.push_back(
+                  [name = ToTrackName(subscribe_info.track),
+                   track_hash = subscribe_info.details.track_hash.track_fullname_hash,
+                   params = ToParams(subscribe_info)](Delegate& delegate) {
+                      delegate.OnPeerSubscribe(name, track_hash, params);
+                  });
             }
         } else {
             const auto track = subscribe_info.track.Key();
@@ -409,16 +410,40 @@ namespace moq::fabric {
                 SPDLOG_LOGGER_INFO(LOGGER, "No peers left for subscribe fullname: {}", track.fullname_hash);
             }
 
-            if (auto* delegate = LoadDelegate()) {
-                // A leftover fib is not a subscriber. The publisher stops when no remote node
-                // still wants the track.
-                delegate->OnPeerUnsubscribe(track.scope_id, track.fullname_hash, remote_subscribers);
-            }
+            // A leftover fib is not a subscriber. The publisher stops when no remote node
+            // still wants the track.
+            subscribe_events_.push_back([track, remote_subscribers](Delegate& delegate) {
+                delegate.OnPeerUnsubscribe(track.scope_id, track.fullname_hash, remote_subscribers);
+            });
         }
 
+        ReportSubscribeEvents(ib_lock);
     } catch (const std::exception& e) {
         SPDLOG_LOGGER_ERROR(LOGGER, "Caught exception during subscribe info received: {}", e.what());
         // ignore
+    }
+
+    void Engine::ReportSubscribeEvents(std::unique_lock<std::recursive_mutex>& ib_lock)
+    {
+        if (reporting_subscribes_) {
+            return;
+        }
+        reporting_subscribes_ = true;
+        while (!subscribe_events_.empty()) {
+            const auto event = std::move(subscribe_events_.front());
+            subscribe_events_.pop_front();
+
+            ib_lock.unlock();
+            try {
+                if (auto* delegate = LoadDelegate()) {
+                    event(*delegate);
+                }
+            } catch (const std::exception& e) {
+                SPDLOG_LOGGER_ERROR(LOGGER, "Caught exception in a subscribe callback: {}", e.what());
+            }
+            ib_lock.lock();
+        }
+        reporting_subscribes_ = false;
     }
 
     void Engine::AnnounceInfoReceived(PeerSessionId peer_session_id,
@@ -877,6 +902,7 @@ namespace moq::fabric {
                                     bool ignored = false;
                                     entry->second.ConsumeOpen(step.key, ignored);
                                 }
+                                ReleaseDrainedPeerEgress(peer_session_id, data_header.sns_id, step.egress_id);
                             }
                         } else if (const auto entry = fib->second.find(step.egress_id); entry == fib->second.end()) {
                             discard = std::move(opened);
@@ -945,6 +971,8 @@ namespace moq::fabric {
                     } else {
                         step.session->FinishStream(step.stream);
                     }
+                    std::lock_guard lock(info_base_->mutex_);
+                    ReleaseDrainedPeerEgress(peer_session_id, data_header.sns_id, step.egress_id);
                 }
             });
         }
@@ -984,7 +1012,7 @@ namespace moq::fabric {
                     }
                     fib_entry.streams.erase(stream_it);
                     fib_entry.opening.erase(key);
-                    if (fib_entry.drain && fib_entry.streams.empty()) {
+                    if (fib_entry.drain && fib_entry.Idle()) {
                         finished_drains.push_back(it->first);
                     }
                 } else {
@@ -1154,6 +1182,7 @@ namespace moq::fabric {
                               if (fib != info_base_->client_fib_.end()) {
                                   bool ignored = false;
                                   fib->second.ConsumeOpen(out.key, ignored);
+                                  ReleaseDrainedClient(track, out.session_id);
                               }
                           } else {
                               const auto [inserted_it, inserted] = fib->second.streams.try_emplace(out.key, opened);
@@ -1210,6 +1239,8 @@ namespace moq::fabric {
                       } else {
                           out.session->FinishStream(out.stream);
                       }
+                      std::lock_guard lock(info_base_->mutex_);
+                      ReleaseDrainedClient(track, out.session_id);
                   }
               });
         }
@@ -1332,7 +1363,7 @@ namespace moq::fabric {
 
     void Engine::Announce(const TrackName& track_name, Announcement kind, Encoding encoding, bool withdraw)
     {
-        std::lock_guard lock(info_base_->mutex_);
+        std::unique_lock lock(info_base_->mutex_);
         const auto track_full_name = ToFullName(track_name);
         const bool publish_namespace = kind == Announcement::kNamespace;
         AnnounceInfo ai;
@@ -1465,16 +1496,18 @@ namespace moq::fabric {
             }
 
             for (const auto& sub_info : to_notify) {
-                if (auto* delegate = LoadDelegate()) {
-                    SPDLOG_LOGGER_INFO(LOGGER,
-                                       "Notifying delegate of subscribe fullname: {}",
-                                       sub_info.details.track_hash.track_fullname_hash);
-                    delegate->OnPeerSubscribe(ToTrackName(sub_info.track),
-                                              sub_info.details.track_hash.track_fullname_hash,
-                                              ToParams(sub_info));
-                }
+                SPDLOG_LOGGER_INFO(LOGGER,
+                                   "Notifying delegate of subscribe fullname: {}",
+                                   sub_info.details.track_hash.track_fullname_hash);
+                subscribe_events_.push_back([name = ToTrackName(sub_info.track),
+                                             track_hash = sub_info.details.track_hash.track_fullname_hash,
+                                             params = ToParams(sub_info)](Delegate& delegate) {
+                    delegate.OnPeerSubscribe(name, track_hash, params);
+                });
             }
         }
+
+        ReportSubscribeEvents(lock);
     }
 
     // -------------------------------------------------------------
@@ -1695,7 +1728,7 @@ namespace moq::fabric {
                 if (entry.update_ref == update_ref)
                     continue;
 
-                if (!entry.streams.empty()) {
+                if (!entry.Idle()) {
                     entry.drain = true;
                     SPDLOG_LOGGER_DEBUG(LOGGER,
                                         "SNS update draining peer session: {} sns id: {} open streams: {}",
@@ -2442,7 +2475,7 @@ namespace moq::fabric {
             return;
         }
 
-        if (it->second.streams.empty()) {
+        if (it->second.Idle()) {
             const auto nodes = session->SubscribeSourceNodes(track);
             info_base_->client_fib_.erase(it);
             for (const auto node : nodes) {
@@ -2554,7 +2587,7 @@ namespace moq::fabric {
                     continue;
                 }
 
-                if (stale_it->second.streams.empty()) {
+                if (stale_it->second.Idle()) {
                     sess->RemovePeerSnsSourceNode(ingress.first, ingress.second, 0);
                     fib->second.erase(stale_it);
                 } else {
@@ -2567,7 +2600,7 @@ namespace moq::fabric {
     void Engine::ReleaseDrainedClient(TrackKey track, PeerSessionId session_id)
     {
         auto it = info_base_->client_fib_.find({ track, session_id });
-        if (it == info_base_->client_fib_.end() || !it->second.drain || !it->second.streams.empty()) {
+        if (it == info_base_->client_fib_.end() || !it->second.drain || !it->second.Idle()) {
             return;
         }
 
@@ -2589,7 +2622,7 @@ namespace moq::fabric {
             return;
         }
         auto it = fib->second.find(egress_id);
-        if (it == fib->second.end() || !it->second.drain || !it->second.streams.empty()) {
+        if (it == fib->second.end() || !it->second.drain || !it->second.Idle()) {
             return;
         }
         if (const auto out = it->second.peer_session.lock()) {
@@ -2683,7 +2716,7 @@ namespace moq::fabric {
                         out_peer_sess->CloseStream(stream_it->second, flag);
                         entry.streams.erase(stream_it);
                         entry.opening.erase(stream_key);
-                        if (entry.drain && entry.streams.empty()) {
+                        if (entry.drain && entry.Idle()) {
                             finished_drains.push_back(out_peer_sess_id);
                         }
                     }
