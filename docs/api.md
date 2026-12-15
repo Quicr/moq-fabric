@@ -564,7 +564,7 @@ void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool r
 }
 ```
 
-The sender enforces the TTL. It compares the bytes the QUIC stream has transmitted at least once against the end of each `SendToNodeChannel` call. Relays carry `ttl_ms` in the channel header but do not apply it. TTL checks stop once the sender calls `CloseNodeChannel`.
+The sender enforces the TTL. It compares the bytes the QUIC stream has transmitted at least once against the end of each `SendToNodeChannel` call. Relays carry `ttl_ms` in the channel header but do not apply it. TTL checks stop once the sender calls `CloseNodeChannel`. The transmitted offset is read from `picoquic_internal.h`. When moq-fabric is built against an installed picoquic that does not ship that header, the offset is unknown and the TTL never resets a channel.
 
 When the best path to the target changes, an open channel stays on its current path until it closes. A new channel uses the new path.
 
