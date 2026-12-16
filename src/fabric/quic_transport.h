@@ -119,7 +119,8 @@ namespace moq::fabric {
         // datagram has been written, then once more so the socket stays open for that write.
         struct CloseFlush;
         void WatchCloseSend(const std::shared_ptr<CloseFlush>& flush);
-        // Runs inline on this connection's network thread. Otherwise queues the work and returns.
+        // Runs inline on this connection's network thread when no posted work is waiting. Otherwise queues
+        // the work and returns.
         // Waiting here deadlocks when two relays forward to each other from their QUIC callbacks.
         void Dispatch(std::function<void()> fn);
 
@@ -174,6 +175,7 @@ namespace moq::fabric {
 
         void StartThread();
         void Drain();
+        /// Posted work is waiting or still running.
         bool Posted();
         void Post(std::function<void()> fn);
         void Run(std::function<void()> fn);
@@ -212,6 +214,8 @@ namespace moq::fabric {
 
         std::mutex queue_mutex_;
         std::vector<std::function<void()>> queue_;
+        // Work taken from queue_ is still running.
+        bool draining_{ false };
         bool in_after_send_{ false };
         std::vector<std::function<void()>> after_send_;
         std::vector<std::function<void()>> after_send_deferred_;

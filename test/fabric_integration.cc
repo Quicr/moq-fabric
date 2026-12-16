@@ -2380,6 +2380,67 @@ TEST_CASE("A relay refuses a dialer that offers a different ALPN")
     CHECK_FALSE(listener.HasIdentifiedPeer("raw-released"));
 }
 
+TEST_CASE("Sends from two threads arrive in the order they were made")
+{
+    const TestIdentity identity;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string received;
+    QuicConnection::Handlers handlers;
+    handlers.on_stream = [&](uint64_t, bool, std::vector<uint8_t> data, bool) {
+        std::lock_guard lock(mu);
+        received.append(data.begin(), data.end());
+        cv.notify_all();
+    };
+    std::shared_ptr<QuicConnection> accepted;
+    const auto port = EphemeralPort();
+    const auto listener =
+      QuicEndpoint::Listen(identity.cert(), identity.key(), port, [&](const std::shared_ptr<QuicConnection>& conn) {
+          conn->SetHandlers(handlers);
+          std::lock_guard lock(mu);
+          accepted = conn;
+      });
+
+    std::promise<void> ready;
+    QuicConnection::Handlers dial_handlers;
+    dial_handlers.on_ready = [&] { ready.set_value(); };
+    const auto dialer = QuicEndpoint::Dial(
+      identity.cert(), identity.key(), "127.0.0.1", port, std::move(dial_handlers), std::string(kAlpn));
+    dialer->Start();
+    REQUIRE(ready.get_future().wait_for(kWait) == std::future_status::ready);
+    const auto stream = dialer->OpenBidirectional(0);
+    REQUIRE(stream);
+
+    // Hold the packet thread while this thread sends first. The packet thread then sends second.
+    std::promise<void> held;
+    std::promise<void> first_sent;
+    dialer->Post([&] {
+        held.set_value();
+        first_sent.get_future().wait();
+        dialer->Send(stream->id, Bytes("second"), false);
+    });
+    held.get_future().wait();
+    dialer->Send(stream->id, Bytes("first "), false);
+    first_sent.set_value();
+
+    {
+        std::unique_lock lock(mu);
+        cv.wait_for(lock, kWait, [&] { return received.size() >= 12; });
+        CHECK(received == "first second");
+    }
+
+    dialer->SetHandlers({});
+    dialer->Close();
+    dialer->StopEndpoint();
+    {
+        std::lock_guard lock(mu);
+        if (accepted) {
+            accepted->SetHandlers({});
+        }
+    }
+    listener->Shutdown();
+}
+
 TEST_CASE("Data from a session the engine no longer holds is dropped")
 {
     // Teardown removes a session from the maps while its packet thread can still deliver data.

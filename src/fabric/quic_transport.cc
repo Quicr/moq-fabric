@@ -192,7 +192,8 @@ namespace moq::fabric {
         if (!endpoint_ || !endpoint_->active_) {
             return;
         }
-        if (endpoint_->OnNetworkThread()) {
+        // Passing posted work would put two messages on the control stream in the wrong order.
+        if (endpoint_->OnNetworkThread() && !endpoint_->Posted()) {
             fn();
             return;
         }
@@ -641,16 +642,19 @@ namespace moq::fabric {
         {
             std::lock_guard lock(queue_mutex_);
             batch.swap(queue_);
+            draining_ = !batch.empty();
         }
         for (auto& fn : batch) {
             fn();
         }
+        std::lock_guard lock(queue_mutex_);
+        draining_ = false;
     }
 
     bool QuicEndpoint::Posted()
     {
         std::lock_guard lock(queue_mutex_);
-        return !queue_.empty();
+        return draining_ || !queue_.empty();
     }
 
     void QuicEndpoint::AfterNextSend(std::function<void()> fn)
