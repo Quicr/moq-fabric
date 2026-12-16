@@ -49,6 +49,15 @@ namespace moq::fabric {
             bool best_info_changed{ false };
         };
 
+        /// What changed when a path to a node was dropped.
+        struct NodeRemoveResult
+        {
+            /// Another session still reaches the node.
+            bool still_reachable{ false };
+            /// The dropped path was the selected one.
+            bool was_best{ false };
+        };
+
         /**
          * @brief Add or update node in the info base
          * @details This will add or update a node in the info base. Upon update, other tables
@@ -59,10 +68,25 @@ namespace moq::fabric {
         /**
          * @brief Remove node from the info base
          */
-        /// Drops the path to `node_id` learned on `peer_session_id`. Returns true when another
-        /// session still reaches that node. A node with no remaining path starts the subscribe
-        /// sequence retention interval.
-        bool RemoveNode(PeerSessionId peer_session_id, NodeIdValueType node_id);
+        /// Drops the path to `node_id` learned on `peer_session_id`. A node with no remaining path
+        /// starts the subscribe sequence retention interval.
+        NodeRemoveResult RemoveNode(PeerSessionId peer_session_id, NodeIdValueType node_id);
+
+        /// True when nothing a peer uses from the advertisement differs.
+        static bool SameAdvertisement(const NodeInfo& left, const NodeInfo& right);
+
+        /// The selected path to a node: its session, and the advertisement learned on it.
+        struct Route
+        {
+            std::shared_ptr<PeerSession> session;
+            NodeInfo info;
+        };
+
+        /// The selected path to `node_id`, or nullopt when no session reaches it.
+        std::optional<Route> BestRoute(NodeIdValueType node_id) const;
+
+        /// True when `peer_session_id` has advertised a path to `node_id`.
+        bool ReachesNode(PeerSessionId peer_session_id, NodeIdValueType node_id) const;
 
         /// One ingress stream whose objects were delivered to the local subscriber.
         struct DeliveredStream
@@ -85,11 +109,11 @@ namespace moq::fabric {
             std::uint64_t egress_stream_id{ 0 };
         };
 
-        /// Nodes that were reached only through the purged session, with the advertisement to withdraw.
+        /// What was dropped with a session.
         struct SessionPurge
         {
+            /// Nodes that were reached only through the session.
             std::vector<NodeIdValueType> gone;
-            std::vector<NodeInfo> nodes;
             /// Local streams from this session. It is gone, so they will not receive a QUIC close.
             std::vector<DeliveredStream> streams;
             /// Channel hops that entered or left through this session. The other side has to be closed.
@@ -226,6 +250,9 @@ namespace moq::fabric {
          */
         bool AddAnnounce(const AnnounceInfo& announce_info);
         bool AddAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id);
+
+        /// Remove every announce from a source that has left the node table.
+        void DropAnnouncesFrom(NodeIdValueType source);
 
         /**
          * @brief Remove an announce from the info base
