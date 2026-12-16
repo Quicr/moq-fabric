@@ -565,6 +565,18 @@ namespace {
 
         bool HasSubscribers(TrackId track) const { return node_->HasSubscribers(track.scope, track.hash); }
 
+        bool WaitNoSubscribers(TrackId track, std::chrono::milliseconds timeout) const
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            while (HasSubscribers(track)) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return true;
+        }
+
         /// Runs inside OnPeerSubscribe and OnPeerUnsubscribe. Set it before the peers connect.
         void OnSubscribeChange(std::function<void(bool subscribed)> hook)
         {
@@ -1913,6 +1925,122 @@ TEST_CASE("No data callbacks arrive after SetDelegate(nullptr) settles")
     const int settled = counter.data;
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(counter.data == settled);
+}
+
+TEST_CASE("Relays drop a node that was attached to both of them")
+{
+    // a and b peer with each other, and x with both. Each then has a path to x through the other.
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-a", "live");
+    const auto id = PeerManager::HashTrack(track);
+    a.Publish(track, Bytes("from-a"));
+
+    auto x = std::make_unique<Relay>(
+      "edge-x",
+      NodeType::kEdge,
+      std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", a.port() }, { "127.0.0.1", b.port() } },
+      identity);
+    REQUIRE(a.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    REQUIRE(b.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    const auto x_track = MakeTrack("edge-x", "live");
+    x->Publish(x_track, Bytes("from-x"));
+    REQUIRE(b.WaitTrack(x_track, kWait));
+    x->Subscribe(track);
+    REQUIRE(x->WaitPayload(id, kWait));
+
+    x.reset();
+    CHECK_MESSAGE(a.WaitNoSubscribers(id, kWait), "a still has edge-x as a subscriber");
+
+    // A relay that joins now learns only what is left.
+    Relay late("edge-late", NodeType::kEdge, { { "127.0.0.1", b.port() } }, identity);
+    const auto marker = MakeTrack("edge-a", "marker");
+    REQUIRE(late.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    a.Publish(marker, Bytes("marker"));
+    REQUIRE(late.WaitTrack(marker, kWait));
+    CHECK_FALSE(late.WaitTrack(x_track, std::chrono::milliseconds(0)));
+}
+
+TEST_CASE("Relays in a loop drop a node that was attached to one of them")
+{
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    Relay c("edge-c", NodeType::kEdge, { { "127.0.0.1", a.port() }, { "127.0.0.1", b.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-c", PeerOrigin::kAccepted, kWait));
+    REQUIRE(b.WaitConnectedTo("edge-c", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-b", "live");
+    const auto id = PeerManager::HashTrack(track);
+    b.Publish(track, Bytes("from-b"));
+
+    auto x = std::make_unique<Relay>(
+      "edge-x", NodeType::kEdge, std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    x->Subscribe(track);
+    REQUIRE(x->WaitPayload(id, kWait));
+
+    x.reset();
+    CHECK_MESSAGE(b.WaitNoSubscribers(id, kWait), "b still has edge-x as a subscriber");
+}
+
+TEST_CASE("A withdrawn path moves the subscriber to the path that is left")
+{
+    // a reaches d through c, the cheaper way, and through b. c has no other path to d, so it
+    // withdraws d from a when that link goes.
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    Relay c("edge-c", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    Relay d("edge-d", NodeType::kEdge, {}, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+    REQUIRE(a.WaitConnectedTo("edge-c", PeerOrigin::kAccepted, kWait));
+    REQUIRE(d.Add("127.0.0.1", c.port(), 150).ok);
+    REQUIRE(c.WaitConnectedTo("edge-d", PeerOrigin::kAccepted, kWait));
+    REQUIRE(d.Add("127.0.0.1", b.port(), 300).ok);
+    REQUIRE(b.WaitConnectedTo("edge-d", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-a", "live");
+    const auto id = PeerManager::HashTrack(track);
+    a.Publish(track, Bytes("from-a"));
+    REQUIRE(d.WaitTrack(track, kWait));
+    d.Subscribe(track);
+    REQUIRE(a.WaitSubscribeTracksAtLeast("edge-c", 1, kWait));
+
+    REQUIRE(d.Remove("127.0.0.1", c.port()).ok);
+    REQUIRE_MESSAGE(a.WaitSubscribeTracksAtLeast("edge-b", 1, kWait), "a did not move the subscriber to b");
+    a.Send(id, DataType::kNewStream, 2, Bytes("through-b"));
+    CHECK(d.WaitBytes(id, "through-b", kWait));
+}
+
+TEST_CASE("A relay that loses its only path to a subscriber gets the subscribe back with the next path")
+{
+    // a uses its path to x through b, so b is not told of a's own, dearer one. When x leaves b, b
+    // has no path until a advertises that one.
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+    Relay x("edge-x", NodeType::kEdge, {}, identity);
+    REQUIRE(x.Add("127.0.0.1", b.port()).ok);
+    REQUIRE(b.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    REQUIRE(x.Add("127.0.0.1", a.port(), 1000).ok);
+    REQUIRE(a.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-b", "live");
+    const auto id = PeerManager::HashTrack(track);
+    b.Publish(track, Bytes("from-b"));
+    REQUIRE(x.WaitTrack(track, kWait));
+    x.Subscribe(track);
+    REQUIRE(b.WaitSubscribeTracksAtLeast("edge-x", 1, kWait));
+
+    REQUIRE(x.Remove("127.0.0.1", b.port()).ok);
+    REQUIRE_MESSAGE(b.WaitSubscribeTracksAtLeast("edge-a", 1, kWait), "b did not get the subscribe back");
+    b.Send(id, DataType::kNewStream, 2, Bytes("through-a"));
+    CHECK(x.WaitBytes(id, "through-a", kWait));
 }
 
 TEST_CASE("Five relays in a full mesh deliver every track to every node")
