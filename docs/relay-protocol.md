@@ -54,7 +54,6 @@ QUIC connections use the ALPN `moq-fabric-xx`. `xx` goes up by one with each cha
 | `moq-fabric` | Releases through 0.1.4 |
 | `moq-fabric-01` | Adds the scope ID to `SUBSCRIBE_INFO`, `ANNOUNCE_INFO`, and the data headers |
 | `moq-fabric-02` | Release 0.3.0. Message layouts are unchanged. Keeps 0.3.0 relays from peering with 0.2.x relays |
-| `moq-fabric-03` | Adds the node channel data header (`DATA_NODE_CHANNEL`, DataType 3 to 6) |
 
 Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
 
@@ -485,7 +484,7 @@ A receiver rejects a header whose `header_len` is below 2, past the end of the r
 sequenceDiagram
     participant A as Dialer
     participant B as Acceptor
-    A->>B: QUIC handshake, ALPN moq-fabric-03
+    A->>B: QUIC handshake, ALPN moq-fabric-02
     A->>B: Open bidirectional stream
     A->>B: CONNECT(mode=Both, node=A, path=[])
     B->>A: CONNECT_RESPONSE(code=0, node=B, path=[])
