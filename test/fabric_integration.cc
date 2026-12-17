@@ -2087,7 +2087,7 @@ TEST_CASE("A relay refuses a dialer that offers a different ALPN")
     CHECK_FALSE(listener.HasIdentifiedPeer("raw-released"));
 }
 
-TEST_CASE("Sends from two threads arrive in the order they were made")
+TEST_CASE("Sends from two threads arrive in order")
 {
     const TestIdentity identity;
     std::mutex mu;
@@ -2118,22 +2118,42 @@ TEST_CASE("Sends from two threads arrive in the order they were made")
     const auto stream = dialer->OpenBidirectional(0);
     REQUIRE(stream);
 
-    // Hold the packet thread while this thread sends first. The packet thread then sends second.
-    std::promise<void> held;
-    std::promise<void> first_sent;
-    dialer->Post([&] {
-        held.set_value();
-        first_sent.get_future().wait();
-        dialer->Send(stream->id, Bytes("second"), false);
-    });
-    held.get_future().wait();
-    dialer->Send(stream->id, Bytes("first "), false);
-    first_sent.set_value();
-
-    {
+    const auto receives = [&](std::string_view expected) {
         std::unique_lock lock(mu);
-        cv.wait_for(lock, kWait, [&] { return received.size() >= 12; });
-        CHECK(received == "first second");
+        cv.wait_for(lock, kWait, [&] { return received.size() >= expected.size(); });
+        return std::exchange(received, {}) == expected;
+    };
+
+    SUBCASE("In-order sends keep the order in which they were made")
+    {
+        // Hold the packet thread while this thread sends first. The packet thread then sends second.
+        std::promise<void> held;
+        std::promise<void> first_sent;
+        dialer->Post([&] {
+            held.set_value();
+            first_sent.get_future().wait();
+            dialer->SendInOrder(stream->id, Bytes("second"));
+        });
+        held.get_future().wait();
+        dialer->SendInOrder(stream->id, Bytes("first "));
+        first_sent.set_value();
+        CHECK(receives("first second"));
+    }
+
+    SUBCASE("Queued work sends its data ahead of a later send")
+    {
+        // Forwarding queues its send as work. The end of the stream is queued behind it, directly.
+        std::promise<void> held;
+        std::promise<void> queued;
+        dialer->Post([&] {
+            held.set_value();
+            queued.get_future().wait();
+        });
+        held.get_future().wait();
+        dialer->Post([&] { dialer->Send(stream->id, Bytes("last "), false); });
+        dialer->Send(stream->id, Bytes("end"), true);
+        queued.set_value();
+        CHECK(receives("last end"));
     }
 
     dialer->SetHandlers({});
