@@ -244,6 +244,15 @@ namespace moq::fabric {
         });
     }
 
+    bool QuicConnection::StreamSentOffsetSupported()
+    {
+#ifdef MOQ_FABRIC_HAVE_PICOQUIC_INTERNAL
+        return true;
+#else
+        return false;
+#endif
+    }
+
     std::optional<uint64_t> QuicConnection::StreamSentOffset(uint64_t stream_id)
     {
 #ifndef MOQ_FABRIC_HAVE_PICOQUIC_INTERNAL

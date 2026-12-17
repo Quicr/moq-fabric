@@ -273,6 +273,10 @@ namespace moq::fabric {
                                                  std::vector<uint8_t> name,
                                                  bool exact);
 
+        /// Source nodes that announced exactly `name_space` as a namespace. An empty-name track
+        /// announce shares the record but is not included.
+        std::set<NodeIdValueType> GetNamespaceAnnounceIds(ScopeId scope_id, const NameSpace& name_space);
+
         /**
          * @brief Gets the best peer session for given node id
          */

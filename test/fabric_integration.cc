@@ -2333,6 +2333,27 @@ TEST_CASE("OriginNodes names the publisher of a track or of the namespace over i
     CHECK(subscriber.node().OriginNodes(MakeTrack("room", "video", 1)).empty());
 }
 
+TEST_CASE("OriginNodes skips an empty-name track and finds the empty namespace")
+{
+    // An empty-name track has the same hash as its namespace but does not cover other tracks.
+    const TestIdentity identity;
+    Relay subscriber("edge-sub", NodeType::kEdge, {}, identity);
+    Relay track_pub("edge-track", NodeType::kEdge, { { "127.0.0.1", subscriber.port() } }, identity);
+    Relay root_pub("edge-root", NodeType::kEdge, { { "127.0.0.1", subscriber.port() } }, identity);
+
+    const auto empty_name = MakeTrack("solo", "");
+    track_pub.Publish(empty_name, Bytes("x"));
+    REQUIRE(subscriber.WaitTrack(empty_name, kWait));
+    CHECK(subscriber.node().OriginNodes(MakeTrack("solo", "video")).empty());
+
+    TrackName root;
+    root_pub.PublishNamespace(root);
+    REQUIRE(subscriber.WaitNamespace(root, kWait));
+    const std::vector<std::uint64_t> expected{ root_pub.node().LocalNodeId() };
+    CHECK(subscriber.node().OriginNodes(MakeTrack("solo", "video")) == expected);
+    CHECK(subscriber.node().OriginNodes(MakeTrack("other", "audio")) == expected);
+}
+
 TEST_CASE("A relay drops a peer that answers CONNECT with an error")
 {
     const TestIdentity identity;

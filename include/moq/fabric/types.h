@@ -86,6 +86,7 @@ namespace moq::fabric {
         kErrorNoRoute,         ///< No peer path reaches the node, or the node is this node
         kErrorInvalidDataType, ///< The data type is not a channel type
         kErrorNotFound,        ///< No open channel has that id
+        kErrorTtlUnsupported,  ///< `ttl_ms` is not zero, and this build cannot read how much of a stream was sent
     };
 
     struct NodeChannelResult

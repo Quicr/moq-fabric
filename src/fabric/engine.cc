@@ -1053,10 +1053,10 @@ namespace moq::fabric {
             }
         }
 
-        // A namespace announce is stored under the namespace with an empty track name.
-        for (auto size = name.name_space.size(); size > 0; --size) {
+        // Longest covering namespace first, down to the empty namespace, which covers every track.
+        for (auto size = name.name_space.size() + 1; size-- > 0;) {
             const std::vector<std::vector<uint8_t>> prefix(name.name_space.begin(), name.name_space.begin() + size);
-            auto covering = collect(info_base_->GetAnnounceIds(name.scope_id, ToNamespace(prefix), {}, true));
+            auto covering = collect(info_base_->GetNamespaceAnnounceIds(name.scope_id, ToNamespace(prefix)));
             if (!covering.empty()) {
                 return covering;
             }
@@ -1341,6 +1341,9 @@ namespace moq::fabric {
     {
         if (!IsChannelType(type)) {
             return { NodeChannelStatus::kErrorInvalidDataType, 0 };
+        }
+        if (ttl_ms != 0 && !QuicConnection::StreamSentOffsetSupported()) {
+            return { NodeChannelStatus::kErrorTtlUnsupported, 0 };
         }
         if (node_id == 0 || node_id == node_info_.id) {
             return { NodeChannelStatus::kErrorNoRoute, 0 };
