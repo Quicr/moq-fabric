@@ -183,25 +183,42 @@ namespace moq::fabric {
         if (!endpoint_ || !endpoint_->active_) {
             return;
         }
-        // Passing posted work would put two messages on the control stream in the wrong order.
-        if (endpoint_->OnNetworkThread() && !endpoint_->Posted()) {
+        if (endpoint_->OnNetworkThread()) {
             fn();
             return;
         }
         endpoint_->Post(std::move(fn));
     }
 
-    void QuicConnection::Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
+    std::function<void()> QuicConnection::StreamWrite(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
     {
         std::vector<uint8_t> bytes(data.begin(), data.end());
         auto self = shared_from_this();
-        Dispatch([self, stream_id, bytes = std::move(bytes), fin] {
+        return [self, stream_id, bytes = std::move(bytes), fin] {
             if (self->cnx_ == nullptr || self->closing_) {
                 return;
             }
             picoquic_add_to_stream(
               self->cnx_, stream_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), fin ? 1 : 0);
-        });
+        };
+    }
+
+    void QuicConnection::Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
+    {
+        Dispatch(StreamWrite(stream_id, data, fin));
+    }
+
+    void QuicConnection::SendInOrder(uint64_t stream_id, std::span<const uint8_t> data)
+    {
+        if (!endpoint_ || !endpoint_->active_) {
+            return;
+        }
+        auto write = StreamWrite(stream_id, data, false);
+        if (endpoint_->OnNetworkThread() && !endpoint_->Posted()) {
+            write();
+            return;
+        }
+        endpoint_->Post(std::move(write));
     }
 
     void QuicConnection::SendDatagram(std::span<const uint8_t> data)
