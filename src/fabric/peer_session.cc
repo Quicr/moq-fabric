@@ -584,7 +584,8 @@ namespace moq::fabric {
             return;
         }
 
-        connection->Send(control->id, msg, false);
+        // An advertisement and its withdrawal can come from two threads and must not swap.
+        connection->SendInOrder(control->id, msg);
     }
 
     void PeerSession::SendSns(const SubscribeNodeSet& sns, bool withdraw) const
