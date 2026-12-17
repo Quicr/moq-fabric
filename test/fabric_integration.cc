@@ -764,7 +764,10 @@ namespace {
         }
 
         /// Runs inside the first OnPeerChannelData of each inbound channel. Set it before the peers connect.
-        void OnChannelOpen(std::function<void(std::uint64_t channel_id)> hook) { app_.on_channel_open = std::move(hook); }
+        void OnChannelOpen(std::function<void(std::uint64_t channel_id)> hook)
+        {
+            app_.on_channel_open = std::move(hook);
+        }
 
         std::optional<ChannelClose> WaitChannelClosed(std::uint64_t channel_id, std::chrono::milliseconds timeout)
         {
@@ -1164,7 +1167,8 @@ namespace {
 
         void SendDatagram(std::vector<uint8_t> bytes)
         {
-            connection_->Post([connection = connection_, bytes = std::move(bytes)] { connection->SendDatagram(bytes); });
+            connection_->Post(
+              [connection = connection_, bytes = std::move(bytes)] { connection->SendDatagram(bytes); });
         }
 
         RawControl control;

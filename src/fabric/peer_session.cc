@@ -1011,7 +1011,8 @@ namespace moq::fabric {
         try {
             data_header.Deserialize(*data);
         } catch (const std::exception& e) {
-            SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {} dropped a datagram, bad data header: {}", GetSessionId(), e.what());
+            SPDLOG_LOGGER_DEBUG(
+              LOGGER, "Peer conn_id {} dropped a datagram, bad data header: {}", GetSessionId(), e.what());
             return;
         }
         manager_.ForwardPeerData(GetSessionId(), false, 0, data_header, data, data_header.header_len, eflags);
