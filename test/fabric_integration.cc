@@ -1388,19 +1388,19 @@ TEST_CASE("Subscribe callbacks keep the order of the changes")
 
 TEST_CASE("Another thread can call the peer manager during a subscribe callback from a local announce")
 {
-    // The subscribe arrives first, so the publisher's own announce reports it on the announcing thread.
+    // The subscribe arrives first, so the publisher's own announce reports it. That runs on the
+    // announcing thread, or on the network thread when it is still reporting the first subscribe.
     const TestIdentity identity;
 
     const auto track = MakeTrack("edge-pub", "live");
     const auto id = IdOf(track);
-    const auto announcing = std::this_thread::get_id();
     std::atomic<bool> armed{ false };
     std::promise<bool> reported;
     std::future<bool> call;
 
     Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
     publisher.OnSubscribeChange([&](bool subscribe) {
-        if (!subscribe || std::this_thread::get_id() != announcing || !armed.exchange(false)) {
+        if (!subscribe || !armed.exchange(false)) {
             return;
         }
         call = std::async(std::launch::async, [&] { return publisher.HasSubscribers(id); });
