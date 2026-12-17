@@ -116,9 +116,6 @@ namespace {
             }
 
             if (is_new_channel) {
-                if (const auto label = LabelOf(source_node_id)) {
-                    name = *label;
-                }
                 logger_->info("channel {} opened by {}{}",
                               channel_id,
                               name,
@@ -186,37 +183,28 @@ namespace {
             return moq::fabric::FormatNodeId(node_id);
         }
 
-        /// The contact label of a direct peer, remembered for later log lines. A node reached only
-        /// through relays is not in Peers() and keeps its numeric name.
-        std::optional<std::string> LabelOf(std::uint64_t node_id)
-        {
-            for (const auto& peer : peers_->Peers()) {
-                if (peer.identified && peer.node_id == node_id) {
-                    std::lock_guard lock(mu_);
-                    names_[node_id] = peer.contact;
-                    return peer.contact;
-                }
-            }
-            return std::nullopt;
-        }
-
         /// Nodes this run should have a channel to: the --remote direct peer, the --remote-id node,
-        /// and every node that opened a channel to this run.
+        /// and every node that opened a channel to this run. Also remembers the contact label of
+        /// each direct peer for log lines. A node reached only through relays keeps its numeric name.
+        /// Runs on the send thread. The receive callbacks only read the names.
         std::map<std::uint64_t, std::string> Targets()
         {
+            std::map<std::uint64_t, std::string> labels;
             std::map<std::uint64_t, std::string> targets;
-            if (!remote_.empty()) {
-                for (const auto& peer : peers_->Peers()) {
-                    if (peer.identified && peer.status == moq::fabric::PeerLinkStatus::kConnected &&
-                        peer.contact == remote_) {
-                        targets.emplace(peer.node_id, peer.contact);
-                    }
+            for (const auto& peer : peers_->Peers()) {
+                if (!peer.identified) {
+                    continue;
+                }
+                labels[peer.node_id] = peer.contact;
+                if (!remote_.empty() && peer.status == moq::fabric::PeerLinkStatus::kConnected &&
+                    peer.contact == remote_) {
+                    targets.emplace(peer.node_id, peer.contact);
                 }
             }
 
             std::lock_guard lock(mu_);
-            for (const auto& [node_id, name] : targets) {
-                names_[node_id] = name;
+            for (const auto& [node_id, label] : labels) {
+                names_[node_id] = label;
             }
             if (remote_id_ != 0) {
                 targets.emplace(remote_id_, NameOf(remote_id_));
@@ -242,9 +230,17 @@ namespace {
                     continue;
                 }
 
+                // A short TTL or a lost path can close the channel before it is recorded below, and
+                // OnPeerChannelClosed ignores an id it does not know. Then the greeting is not found.
                 const std::string greeting = std::string(kGreeting) + "\n";
-                peers_->SendToNodeChannel(opened.channel_id,
-                                          std::make_shared<const std::vector<uint8_t>>(greeting.begin(), greeting.end()));
+                if (peers_->SendToNodeChannel(
+                      opened.channel_id,
+                      std::make_shared<const std::vector<uint8_t>>(greeting.begin(), greeting.end())) ==
+                    moq::fabric::NodeChannelStatus::kErrorNotFound) {
+                    logger_->info(
+                      "channel {} to {} closed while opening, retrying next interval", opened.channel_id, name);
+                    continue;
+                }
                 {
                     std::lock_guard lock(mu_);
                     outbound_[opened.channel_id] = Outbound{ node_id, name };
@@ -269,9 +265,27 @@ namespace {
 
             const std::string bytes = line + "\n";
             const auto data = std::make_shared<const std::vector<uint8_t>>(bytes.begin(), bytes.end());
+            std::vector<std::uint64_t> gone;
             for (const auto& [channel_id, channel] : channels) {
-                if (peers_->SendToNodeChannel(channel_id, data) == moq::fabric::NodeChannelStatus::kOk) {
+                const auto status = peers_->SendToNodeChannel(channel_id, data);
+                if (status == moq::fabric::NodeChannelStatus::kOk) {
                     logger_->info("sent \"{}\" on channel {} to {}", line, channel_id, channel.name);
+                } else if (status == moq::fabric::NodeChannelStatus::kErrorNotFound) {
+                    gone.push_back(channel_id);
+                }
+            }
+
+            // Closed without a callback reaching this run, for example while it was opening.
+            // Forgetting it lets the next interval open a new channel to that node.
+            std::lock_guard lock(mu_);
+            for (const auto channel_id : gone) {
+                if (const auto it = outbound_.find(channel_id); it != outbound_.end()) {
+                    logger_->info("channel {} to {} is gone, reopening", channel_id, it->second.name);
+                    if (const auto by_node = outbound_by_node_.find(it->second.node_id);
+                        by_node != outbound_by_node_.end() && by_node->second == channel_id) {
+                        outbound_by_node_.erase(by_node);
+                    }
+                    outbound_.erase(it);
                 }
             }
         }

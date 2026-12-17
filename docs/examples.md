@@ -432,7 +432,9 @@ const auto opened = peers->CreateNodeChannel(node_id, moq::fabric::DataType::kAp
 
 `kErrorNoRoute` means the node is not reachable yet, and the thread tries again next interval. On `kOk` it keeps `opened.channel_id`, and the first write is the line `moq-fabric-peer/1`. `kAppData` tells the receiver only that the application defines the bytes. That first line names the application protocol, and the receiver closes a channel that starts with anything else.
 
-The thread then writes one line to every open channel with `SendToNodeChannel`. Each write is queued in order on the channel's stream.
+The thread then writes one line to every open channel with `SendToNodeChannel`. Each write is queued in order on the channel's stream. A channel can close before the thread records it, for example with a short `--ttl-ms`, and then no `OnPeerChannelClosed` reaches the peer for it. A write that returns `kErrorNotFound` makes the thread forget that channel, so the next interval opens a new one.
+
+The send thread also reads `Peers()` each interval to remember the contact label of each direct peer for log lines. The receive callbacks only read those labels, so they make no `PeerManager` query.
 
 `OnPeerChannelData` runs on the target. `is_new_channel` is true on the first call for a channel, and `source_node_id` is the node that opened it. The peer remembers that node so the send thread opens a channel back. The bytes are a stream. One write can arrive in pieces, or two writes together, so the callback buffers per `channel_id` and logs whole lines.
 
@@ -440,7 +442,7 @@ The thread then writes one line to every open channel with `SendToNodeChannel`. 
 
 | Channel | Why it closed | `reset` | What the peer does |
 | --- | --- | --- | --- |
-| One it opened | The receiver stopped it, the TTL ran out, or the path was lost | always true | Forgets the channel. The send thread opens a new one when the node is reachable again. |
+| One it opened | The receiver stopped it, the TTL ran out, or the path was lost | always true | Forgets the channel. The send thread opens a new one when the node is reachable again. An id it has not recorded yet is ignored here and caught by the next write. |
 | One opened to it | The sender called `CloseNodeChannel` | false | Forgets the channel and stops answering that node. |
 | One opened to it | The sender reset it, or the path was lost | true | The same. |
 

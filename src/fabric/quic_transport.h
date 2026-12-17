@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -72,6 +73,8 @@ namespace moq::fabric {
 
         uint64_t Id() const { return id_; }
         std::pair<std::string, uint16_t> PeerAddress() const;
+        /// Smoothed RTT. Another packet thread gets the last value read instead of waiting, because
+        /// two packet threads waiting on each other deadlock.
         uint64_t RttUs() const;
 
         void SetHandlers(Handlers handlers);
@@ -124,6 +127,7 @@ namespace moq::fabric {
         Handlers handlers_;
         bool closing_{ false };
         bool closed_notified_{ false };
+        mutable std::atomic<uint64_t> last_rtt_us_{ 0 };
         mutable std::mutex handler_mutex_;
     };
 

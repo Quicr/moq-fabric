@@ -108,6 +108,9 @@ namespace moq::fabric {
 
     uint64_t QuicConnection::RttUs() const
     {
+        if (tls_in_packet_loop && !endpoint_->OnNetworkThread()) {
+            return last_rtt_us_.load();
+        }
         uint64_t rtt = 0;
         auto self = const_cast<QuicConnection*>(this);
         self->Run([this, &rtt] {
@@ -115,6 +118,7 @@ namespace moq::fabric {
                 rtt = picoquic_get_rtt(cnx_);
             }
         });
+        last_rtt_us_.store(rtt);
         return rtt;
     }
 
