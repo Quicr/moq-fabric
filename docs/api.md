@@ -522,7 +522,7 @@ Each channel is one dedicated QUIC stream. The fabric sends it like a `SendData`
 
 The target node receives the bytes in `Delegate::OnPeerChannelData`. That node assigns its own `channel_id` for the inbound channel. `is_new_channel` is true on the first callback, which can have empty `data` when the sender has not written yet. `source_node_id` is the node that created the channel, so the receiver can open a channel back to it.
 
-The receiver can call `CloseNodeChannel` with its inbound `channel_id` to ask the sender to stop. A stop sending travels back through each relay to the sender, which resets the channel and receives `OnPeerChannelClosed` with `reset` true. `reset` is not used on the receiving side.
+The receiver can call `CloseNodeChannel` with its inbound `channel_id` to ask the sender to stop. That works from any `OnPeerChannelData` call, including the first one, so the receiver can reject a channel by its first bytes. Bytes that arrive after the close are not delivered. A stop sending travels back through each relay to the sender, which resets the channel and receives `OnPeerChannelClosed` with `reset` true. `reset` is not used on the receiving side.
 
 `Delegate::OnPeerChannelClosed` reports a channel that ended without this node calling `CloseNodeChannel` for it:
 

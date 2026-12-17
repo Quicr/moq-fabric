@@ -209,6 +209,8 @@ namespace moq::fabric {
         void SendControl(std::vector<uint8_t> msg) const;
         void ProcessControlMessage();
         bool ProcessReceivedData(std::uint64_t stream_id, std::shared_ptr<const std::vector<uint8_t>> data);
+        /// Ask the peer to stop a stream whose data header did not parse, and ignore its later bytes.
+        void RejectStream(std::uint64_t stream_id, const char* reason);
         QuicConnection::Handlers Handlers();
 
       public:
@@ -248,6 +250,8 @@ namespace moq::fabric {
         std::vector<uint8_t> controL_msg_buffer_;
         std::map<std::uint64_t, DataHeader> rx_stream_headers_;
         std::map<std::uint64_t, std::vector<uint8_t>> rx_pending_;
+        /// Streams rejected for a bad data header that the peer has not closed yet.
+        std::set<std::uint64_t> rx_rejected_;
         std::map<SubscribeNodeSetId, std::vector<PendingData>> pending_data_;
 
         /// Guards connection_ and control_stream_. Teardown and application threads change them while the

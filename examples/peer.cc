@@ -126,7 +126,9 @@ namespace {
             }
             if (bad_greeting) {
                 logger_->warn("channel {} from {} is not a moq-fabric-peer channel, closing it", channel_id, name);
-                peers_->CloseNodeChannel(channel_id);
+                if (const auto status = peers_->CloseNodeChannel(channel_id); status != moq::fabric::NodeChannelStatus::kOk) {
+                    logger_->warn("closing channel {} failed with status {}", channel_id, static_cast<int>(status));
+                }
                 return;
             }
             for (const auto& line : lines) {

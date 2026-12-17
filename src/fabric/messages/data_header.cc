@@ -61,16 +61,23 @@ namespace moq::fabric {
 
         header_len = *it++;
 
-        if (header_len > serialized_data.size())
-            throw std::invalid_argument("Serialized data is too short");
+        if (header_len < sizeof(header_len) + sizeof(type) || header_len > serialized_data.size())
+            throw std::invalid_argument("Data header length is out of range");
 
         type = static_cast<DataType>(*it++);
+
+        // header_len is within serialized_data, so each field read below has to be within header_len.
+        const auto require = [this](uint8_t size) {
+            if (header_len < size)
+                throw std::invalid_argument("Data header is too short for its type");
+        };
 
         switch (type) {
             case DataType::kExistingStream:
                 break;
 
             case DataType::kDatagram: {
+                require(kDatagramHeaderSize);
                 sns_id = ValueOf<uint32_t>({ it, it + 4 });
                 it += 4;
 
@@ -84,6 +91,7 @@ namespace moq::fabric {
             }
 
             case DataType::kNewStream: {
+                require(kNewStreamHeaderSize);
                 sns_id = ValueOf<uint32_t>({ it, it + 4 });
                 it += 4;
 
@@ -101,11 +109,9 @@ namespace moq::fabric {
 
             default: {
                 if (!IsChannelType(type)) {
-                    break;
+                    throw std::invalid_argument("Unknown data type");
                 }
-                if (header_len < kChannelHeaderSize || serialized_data.size() < kChannelHeaderSize) {
-                    throw std::invalid_argument("Channel header is too short");
-                }
+                require(kChannelHeaderSize);
 
                 sns_id = ValueOf<uint32_t>({ it, it + 4 });
                 it += 4;

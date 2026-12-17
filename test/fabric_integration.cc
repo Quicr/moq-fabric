@@ -763,6 +763,9 @@ namespace {
             app_.on_channel_data = std::move(hook);
         }
 
+        /// Runs inside the first OnPeerChannelData of each inbound channel. Set it before the peers connect.
+        void OnChannelOpen(std::function<void(std::uint64_t channel_id)> hook) { app_.on_channel_open = std::move(hook); }
+
         std::optional<ChannelClose> WaitChannelClosed(std::uint64_t channel_id, std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(app_.mu);
@@ -805,6 +808,7 @@ namespace {
             std::map<std::uint64_t, InboundChannel> channels;
             std::map<std::uint64_t, ChannelClose> channel_closes;
             std::function<void(std::uint64_t, const std::string&)> on_channel_data;
+            std::function<void(std::uint64_t)> on_channel_open;
 
             void OnPeerChannelData(std::uint64_t source_node_id,
                                    std::uint64_t channel_id,
@@ -827,6 +831,9 @@ namespace {
                     bytes = channel.bytes;
                 }
                 cv.notify_all();
+                if (is_new_channel && on_channel_open) {
+                    on_channel_open(channel_id);
+                }
                 if (on_channel_data) {
                     on_channel_data(source_node_id, bytes);
                 }
@@ -1144,6 +1151,20 @@ namespace {
             connection_->SetHandlers({});
             connection_->Close();
             connection_->StopEndpoint();
+        }
+
+        /// Send `bytes` on a new unidirectional stream and finish it.
+        void SendStream(std::vector<uint8_t> bytes)
+        {
+            connection_->Post([connection = connection_, bytes = std::move(bytes)] {
+                const auto stream = connection->OpenUnidirectional(0);
+                connection->Send(stream->id, bytes, true);
+            });
+        }
+
+        void SendDatagram(std::vector<uint8_t> bytes)
+        {
+            connection_->Post([connection = connection_, bytes = std::move(bytes)] { connection->SendDatagram(bytes); });
         }
 
         RawControl control;
@@ -2349,6 +2370,70 @@ TEST_CASE("A node channel crosses a via and finishes cleanly")
     CHECK_FALSE(right.WaitChannelClosed(opened.channel_id, std::chrono::milliseconds(200)).has_value());
     CHECK(right.SendChannel(opened.channel_id, "late") == NodeChannelStatus::kErrorNotFound);
     CHECK(right.node().CloseNodeChannel(opened.channel_id) == NodeChannelStatus::kErrorNotFound);
+}
+
+TEST_CASE("A receiver closes a node channel from its first data callback")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    std::atomic<int> close_status{ -1 };
+    std::atomic<std::uint64_t> inbound_id{ 0 };
+    std::atomic<std::size_t> first_bytes{ 0 };
+    listener.OnChannelOpen([&](std::uint64_t channel_id) {
+        inbound_id = channel_id;
+        first_bytes = listener.Inbound(channel_id).bytes.size();
+        close_status = static_cast<int>(listener.node().CloseNodeChannel(channel_id));
+    });
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+
+    const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(dialer.SendChannel(opened.channel_id, "hello") == NodeChannelStatus::kOk);
+
+    REQUIRE_MESSAGE(dialer.WaitChannelClosed(opened.channel_id, kWait).has_value(),
+                    "the close from the first callback did not stop the sender");
+    CHECK(close_status.load() == static_cast<int>(NodeChannelStatus::kOk));
+    CHECK(dialer.SendChannel(opened.channel_id, " more") == NodeChannelStatus::kErrorNotFound);
+
+    // The first callback may carry only the header. Nothing after it is delivered.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto inbound = listener.Inbound(inbound_id.load());
+    CHECK_MESSAGE(inbound.bytes.size() == first_bytes.load(), "the receiver got bytes after it closed the channel");
+    CHECK(inbound.opens == 1);
+    CHECK(listener.node().CloseNodeChannel(inbound_id.load()) == NodeChannelStatus::kErrorNotFound);
+    CHECK_FALSE(listener.WaitChannelClosed(inbound_id.load(), std::chrono::milliseconds(100)).has_value());
+}
+
+TEST_CASE("A malformed data header drops only its stream or datagram")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    RawDialer raw(identity, listener.port(), ConnectBytes("raw-bad-header"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-bad-header", kWait));
+
+    // Each header names a type whose fields do not fit in its length, or an unknown type.
+    const std::vector<std::vector<uint8_t>> bad_headers{
+        { 2, static_cast<uint8_t>(DataType::kAppData) },
+        { 2, static_cast<uint8_t>(DataType::kNewStream) },
+        { 2, static_cast<uint8_t>(DataType::kDatagram) },
+        { 2, 0x7f },
+        { 1 },
+    };
+    for (const auto& header : bad_headers) {
+        raw.SendStream(header);
+        raw.SendDatagram(header);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // The listener is still running, keeps the raw peer, and carries a channel from another peer.
+    CHECK(listener.HasIdentifiedPeer("raw-bad-header"));
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+    const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(dialer.SendChannel(opened.channel_id, "still up") == NodeChannelStatus::kOk);
+    CHECK(listener.WaitChannelText("still up", kWait).has_value());
 }
 
 TEST_CASE("Two node channels to one node are separate streams")

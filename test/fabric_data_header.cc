@@ -93,6 +93,27 @@ TEST_CASE("A short node channel header is rejected")
     CHECK_THROWS(decoded.Deserialize(net_data));
 }
 
+TEST_CASE("A header too short for its type or with an unknown type is rejected")
+{
+    for (const auto type : { DataType::kDatagram, DataType::kNewStream, DataType::kAppData }) {
+        DataHeader data_header;
+        data_header.type = type;
+        auto net_data = data_header.Serialize();
+        net_data[0] = 2;
+
+        DataHeader decoded;
+        CHECK_THROWS(decoded.Deserialize(net_data));
+    }
+
+    const std::vector<uint8_t> unknown_type{ 2, 0x7f };
+    const std::vector<uint8_t> no_type{ 1 };
+    const std::vector<uint8_t> past_end{ 30, static_cast<uint8_t>(DataType::kNewStream) };
+    DataHeader decoded;
+    CHECK_THROWS(decoded.Deserialize(unknown_type));
+    CHECK_THROWS(decoded.Deserialize(no_type));
+    CHECK_THROWS(decoded.Deserialize(past_end));
+}
+
 TEST_CASE("Serialize Data Header existing stream")
 {
     std::string test_data = "This is a test data payload";

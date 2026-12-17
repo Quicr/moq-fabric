@@ -10,6 +10,10 @@ namespace moq::fabric {
 
     /// Bytes in the fabric header at the start of a node channel stream.
     constexpr uint8_t kChannelHeaderSize = 19;
+    /// Bytes in the fabric header at the start of a datagram.
+    constexpr uint8_t kDatagramHeaderSize = 22;
+    /// Bytes in the fabric header at the start of a new track stream.
+    constexpr uint8_t kNewStreamHeaderSize = 27;
 
     /**
      * @brief Data object to be sent to subscribers
@@ -43,6 +47,8 @@ namespace moq::fabric {
          *
          * @param serialized_data
          * @return True if successful, false if not enough data
+         * @throws std::invalid_argument when the header length does not fit the data or the type,
+         *         or the type is unknown
          */
         bool Deserialize(std::span<uint8_t const> serialized_data);
 

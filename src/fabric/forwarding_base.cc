@@ -227,6 +227,39 @@ namespace moq::fabric {
         return NoteLocalStream(session_id, stream_id, DeliveredStream{ track, local_stream_id });
     }
 
+    void ForwardingBase::BeginChannelDelivery(std::uint64_t local_stream_id)
+    {
+        std::lock_guard _(mutex_);
+        delivering_channels_[local_stream_id] = false;
+    }
+
+    bool ForwardingBase::CloseDeliveringChannel(std::uint64_t local_stream_id)
+    {
+        std::lock_guard _(mutex_);
+        const auto it = delivering_channels_.find(local_stream_id);
+        if (it == delivering_channels_.end() || it->second) {
+            return false;
+        }
+        it->second = true;
+        return true;
+    }
+
+    ForwardingBase::ChannelNote ForwardingBase::NoteLocalChannel(PeerSessionId session_id,
+                                                                 std::uint64_t stream_id,
+                                                                 const DeliveredStream& stream)
+    {
+        std::lock_guard _(mutex_);
+        const auto it = delivering_channels_.find(stream.local_stream_id);
+        const bool closed = it != delivering_channels_.end() && it->second;
+        if (it != delivering_channels_.end()) {
+            delivering_channels_.erase(it);
+        }
+        if (closed) {
+            return ChannelNote::kClosed;
+        }
+        return NoteLocalStream(session_id, stream_id, stream) ? ChannelNote::kRecorded : ChannelNote::kSessionGone;
+    }
+
     std::optional<std::pair<PeerSessionId, std::uint64_t>> ForwardingBase::ForgetLocalChannel(
       std::uint64_t local_stream_id)
     {

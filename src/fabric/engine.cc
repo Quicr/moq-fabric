@@ -865,13 +865,25 @@ namespace moq::fabric {
 
                     // Same order as a track stream: deliver, then record, so a purge cannot close it first.
                     const auto local_id = info_base_->NextLocalStreamId();
+                    info_base_->BeginChannelDelivery(local_id);
                     delegate->OnPeerChannelData(source, local_id, data_header.type, true, step.client_data);
                     ForwardingBase::DeliveredStream delivered;
                     delivered.local_stream_id = local_id;
                     delivered.channel = true;
                     delivered.source_node_id = source;
-                    if (!info_base_->NoteLocalStream(peer_session_id, stream_id, delivered)) {
-                        delegate->OnPeerChannelClosed(source, local_id, true);
+                    switch (info_base_->NoteLocalChannel(peer_session_id, stream_id, delivered)) {
+                        case ForwardingBase::ChannelNote::kRecorded:
+                            break;
+                        case ForwardingBase::ChannelNote::kSessionGone:
+                            delegate->OnPeerChannelClosed(source, local_id, true);
+                            break;
+                        case ForwardingBase::ChannelNote::kClosed:
+                            if (const auto ingress = FindPeerSession(peer_session_id)) {
+                                auto ingress_stream = std::make_shared<QuicStream>();
+                                ingress_stream->id = stream_id;
+                                ingress->CloseStream(ingress_stream, StreamClose::kStopSending);
+                            }
+                            break;
                     }
                     continue;
                 }
@@ -1504,7 +1516,9 @@ namespace moq::fabric {
         // A channel another node opened toward this one. The sender is asked to stop.
         const auto inbound = info_base_->ForgetLocalChannel(channel_id);
         if (!inbound) {
-            return NodeChannelStatus::kErrorNotFound;
+            // Closed from its first OnPeerChannelData. The stop is sent once that callback returns.
+            return info_base_->CloseDeliveringChannel(channel_id) ? NodeChannelStatus::kOk
+                                                                  : NodeChannelStatus::kErrorNotFound;
         }
         if (const auto ingress = FindPeerSession(inbound->first)) {
             auto ingress_stream = std::make_shared<QuicStream>();
