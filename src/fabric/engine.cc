@@ -2317,7 +2317,17 @@ namespace moq::fabric {
 
         SendKnownNodes(peer_session);
 
-        for (const auto& [th, anno_item] : info_base_->announces_) {
+        // Application threads change these tables under info_base_->mutex_ only. Send from a copy so
+        // the sends do not run under that lock.
+        decltype(info_base_->announces_) announces;
+        decltype(info_base_->subscribes_) subscribes;
+        {
+            std::lock_guard lock(info_base_->mutex_);
+            announces = info_base_->announces_;
+            subscribes = info_base_->subscribes_;
+        }
+
+        for (const auto& [th, anno_item] : announces) {
             for (const auto& [_, anno_info] : anno_item) {
                 if (peer_session.remote_node_info_.id == anno_info.track.source_node_id)
                     continue; // Skip, don't send self or remote to self
@@ -2329,7 +2339,7 @@ namespace moq::fabric {
         }
 
         // Send all subscribes
-        for (auto& [tfh, sub_item] : info_base_->subscribes_) {
+        for (auto& [tfh, sub_item] : subscribes) {
             for (auto& [_, sub_info] : sub_item) {
                 if (peer_session.remote_node_info_.id == sub_info.track.source_node_id)
                     continue; // Skip, don't send self or remote to self
@@ -2453,7 +2463,13 @@ namespace moq::fabric {
 
     void Engine::SendKnownNodes(PeerSession& peer_session)
     {
-        for (auto [key, node_item] : info_base_->nodes_) {
+        decltype(info_base_->nodes_) nodes;
+        {
+            std::lock_guard lock(info_base_->mutex_);
+            nodes = info_base_->nodes_;
+        }
+
+        for (auto [key, node_item] : nodes) {
             if (key.first == peer_session.node_info_.id || key.second == peer_session.GetSessionId() ||
                 key.first == peer_session.remote_node_info_.id)
                 continue; // Skip, node is self, learned from peer, or peer is the node info
