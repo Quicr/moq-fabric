@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2279,6 +2280,61 @@ TEST_CASE("A relay that loses its only path to a subscriber gets the subscribe b
     REQUIRE_MESSAGE(b.WaitSubscribeTracksAtLeast("edge-a", 1, kWait), "b did not get the subscribe back");
     b.Send(id, DataType::kNewStream, 2, Bytes("through-a"));
     CHECK(x.WaitBytes(id, "through-a", kWait));
+}
+
+TEST_CASE("A peer that identifies itself late is sent the nodes learned before")
+{
+    const TestIdentity identity;
+    Relay relay("edge-a", NodeType::kEdge, {}, identity);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<uint8_t> received;
+    std::promise<void> ready;
+    QuicConnection::Handlers handlers;
+    handlers.on_ready = [&] { ready.set_value(); };
+    handlers.on_stream = [&](uint64_t, bool, std::vector<uint8_t> data, bool) {
+        std::lock_guard lock(mu);
+        received.insert(received.end(), data.begin(), data.end());
+        cv.notify_all();
+    };
+    const auto dialer = QuicEndpoint::Dial(
+      identity.cert(), identity.key(), "127.0.0.1", relay.port(), std::move(handlers), std::string(kAlpn));
+    dialer->Start();
+    REQUIRE(ready.get_future().wait_for(kWait) == std::future_status::ready);
+    REQUIRE(relay.WaitPeersUp(1, kWait));
+
+    Relay other("edge-b", NodeType::kEdge, { { "127.0.0.1", relay.port() } }, identity);
+    // The relay answers edge-b once it has recorded it.
+    REQUIRE(other.WaitPeersUp(1, kWait));
+
+    const auto stream = dialer->OpenBidirectional(0);
+    REQUIRE(stream);
+    dialer->Send(stream->id, ConnectBytes("raw-late"), false);
+
+    const auto told = [&] {
+        for (auto rest = std::span<uint8_t>(received); rest.size() >= kCommonHeadersSize;) {
+            const auto type = static_cast<MsgType>(ValueOf<uint16_t>({ rest.begin() + 1, rest.begin() + 3 }));
+            const auto length = ValueOf<uint32_t>({ rest.begin() + 3, rest.begin() + 7 });
+            if (rest.size() < kCommonHeadersSize + length) {
+                break;
+            }
+            if (type == MsgType::kNodeInfoAdvertise &&
+                NodeInfo(rest.subspan(kCommonHeadersSize, length)).contact == "edge-b") {
+                return true;
+            }
+            rest = rest.subspan(kCommonHeadersSize + length);
+        }
+        return false;
+    };
+    {
+        std::unique_lock lock(mu);
+        CHECK_MESSAGE(cv.wait_for(lock, std::chrono::seconds(3), told), "the late peer was not told of edge-b");
+    }
+
+    dialer->SetHandlers({});
+    dialer->Close();
+    dialer->StopEndpoint();
 }
 
 TEST_CASE("Five relays in a full mesh deliver every track to every node")
