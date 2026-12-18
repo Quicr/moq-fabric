@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "exact_bytes.h"
 #include "fabric/messages/data_header.h"
 
 #include <iostream>
@@ -71,4 +72,33 @@ TEST_CASE("Serialize Data Header existing stream")
 
     // Existing stream type produces no serialized data
     CHECK_EQ(net_data.size(), 0);
+}
+
+namespace {
+    // Deserialize may report malformed input by throwing or by returning false.
+    bool Rejects(std::initializer_list<uint8_t> bytes)
+    {
+        const ExactBytes wire(bytes);
+        try {
+            DataHeader header;
+            return !header.Deserialize(wire.span());
+        } catch (const std::exception&) {
+            return true;
+        }
+    }
+}
+
+TEST_CASE("A data header shorter than the fields of its type is rejected")
+{
+    // A new stream header needs 27 bytes.
+    CHECK(Rejects({ 0x02, 0x02 }));
+    // A datagram header needs 22 bytes.
+    CHECK(Rejects({ 0x02, 0x00 }));
+    // The length byte alone does not cover the type.
+    CHECK(Rejects({ 0x00 }));
+}
+
+TEST_CASE("A data header with an unknown type is rejected")
+{
+    CHECK(Rejects({ 0x02, 0x7F }));
 }
