@@ -129,9 +129,9 @@ namespace moq::fabric {
     class NodeInfo
     {
       public:
-        NodeIdValueType id;  ///< Globally unique Node ID
-        NodeType type;       ///< Relay Node Type
-        std::string contact; ///< Relay moq host[:port]
+        NodeIdValueType id{ 0 }; ///< Globally unique Node ID
+        NodeType type;           ///< Relay Node Type
+        std::string contact;     ///< Relay moq host[:port]
 
         // Attributes
         double longitude{ 0 }; ///< 8 byte longitude value detailing the location of the local relay
