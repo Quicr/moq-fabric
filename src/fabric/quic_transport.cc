@@ -190,17 +190,35 @@ namespace moq::fabric {
         endpoint_->Post(std::move(fn));
     }
 
-    void QuicConnection::Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
+    std::function<void()> QuicConnection::StreamWrite(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
     {
         std::vector<uint8_t> bytes(data.begin(), data.end());
         auto self = shared_from_this();
-        Dispatch([self, stream_id, bytes = std::move(bytes), fin] {
+        return [self, stream_id, bytes = std::move(bytes), fin] {
             if (self->cnx_ == nullptr || self->closing_) {
                 return;
             }
             picoquic_add_to_stream(
               self->cnx_, stream_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), fin ? 1 : 0);
-        });
+        };
+    }
+
+    void QuicConnection::Send(uint64_t stream_id, std::span<const uint8_t> data, bool fin)
+    {
+        Dispatch(StreamWrite(stream_id, data, fin));
+    }
+
+    void QuicConnection::SendInOrder(uint64_t stream_id, std::span<const uint8_t> data)
+    {
+        if (!endpoint_ || !endpoint_->active_) {
+            return;
+        }
+        auto write = StreamWrite(stream_id, data, false);
+        if (endpoint_->OnNetworkThread() && !endpoint_->Posted()) {
+            write();
+            return;
+        }
+        endpoint_->Post(std::move(write));
     }
 
     void QuicConnection::SendDatagram(std::span<const uint8_t> data)
@@ -569,16 +587,19 @@ namespace moq::fabric {
         {
             std::lock_guard lock(queue_mutex_);
             batch.swap(queue_);
+            draining_ = !batch.empty();
         }
         for (auto& fn : batch) {
             fn();
         }
+        std::lock_guard lock(queue_mutex_);
+        draining_ = false;
     }
 
     bool QuicEndpoint::Posted()
     {
         std::lock_guard lock(queue_mutex_);
-        return !queue_.empty();
+        return draining_ || !queue_.empty();
     }
 
     void QuicEndpoint::AfterNextSend(std::function<void()> fn)

@@ -135,8 +135,8 @@ namespace moq::fabric {
         void UpdateSessionMetric(const std::shared_ptr<PeerSession>& session, std::uint64_t metric);
         /// Run path selection again after a session metric changes and move subscribers whose next hop changed.
         void RecomputeBestPaths();
-        /// Caller holds mutex_. Sends stored nodes, appending this session's path metric.
-        void SendKnownNodes(PeerSession& peer_session);
+        /// Caller holds mutex_. Advertises every known node on the session.
+        void SendKnownNodes(PeerSession& session);
 
         struct LocatedPeer
         {
@@ -153,8 +153,25 @@ namespace moq::fabric {
         void EraseRedial(const std::string& host);
         static std::string PeerAddressText(const std::string& host, std::uint16_t port);
 
-        void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
-        void PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw = false);
+        /**
+         * @brief Bring every peer's view of a node up to date with the selected path
+         *
+         * @details Call it after the selected path to the node changed or its last path was dropped.
+         *      Each peer gets the new path, or a withdraw of the last one it was sent when there is no
+         *      path or it goes through that peer. Takes mutex_ and the forwarding lock.
+         */
+        void AdvertiseNode(NodeIdValueType node_id);
+        /// The same for one session. Returns true when the peer had no advertisement of the node before.
+        /// Caller holds mutex_ and the forwarding lock.
+        bool AdvertiseNode(PeerSession& session,
+                           NodeIdValueType node_id,
+                           const std::optional<ForwardingBase::Route>& route);
+        /// AdvertiseNode for the nodes whose path went through a lost session.
+        void AdvertiseAfterLoss(PeerSessionId lost_session_id,
+                                const std::vector<NodeIdValueType>& gone,
+                                const std::set<NodeIdValueType>& was_best);
+        /// Sends the stored announces and subscribes from one source. Caller holds the forwarding lock.
+        void SendSourceState(PeerSession& session, NodeIdValueType source);
         std::shared_ptr<PeerSession> GetPeerSession(PeerSessionId peer_session_id);
         /// Null when neither map holds the id. Takes mutex_. Call it without either engine lock held.
         std::shared_ptr<PeerSession> FindPeerSession(PeerSessionId peer_session_id);
@@ -223,6 +240,9 @@ namespace moq::fabric {
 
         std::map<PeerSessionId, std::shared_ptr<PeerSession>> server_peer_sessions_;
         std::map<PeerSessionId, std::shared_ptr<PeerSession>> client_peer_sessions_;
+
+        /// What each session was last advertised, by node. Guarded by mutex_.
+        std::map<PeerSessionId, std::map<NodeIdValueType, NodeInfo>> advertised_nodes_;
 
         /// Accepted peers to dial if their inbound session closes. The value is the session metric.
         std::map<std::pair<std::string, std::uint16_t>, std::optional<std::uint64_t>> inbound_redial_;

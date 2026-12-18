@@ -86,13 +86,13 @@ Either side may dial. Two relays that dial each other at the same time keep both
 
 `CONNECT` is the first control message from the dialer. `CONNECT_RESPONSE` is the first control message from the acceptor. On success the acceptor copies the dialer's node information into the session and both sides sync:
 
-1. Node information already stored, except this node, the remote node, and any node whose path already contains the remote node. The sender appends one path hop for this session before sending.
+1. The selected path of each known node, except this node, the remote node, and any node whose selected path contains the remote node. The sender appends one path hop for this session before sending.
 2. Announcements whose source is not the remote node.
 3. Subscribes whose source is not the remote node. Sync does not advance the subscribe sequence.
 
 A subscribe whose source node is this node is ignored when it arrives. That drops an echo of a subscribe this node originated.
 
-When a session disconnects, node information learned only through it is withdrawn. Subscribes whose source is no longer in the node table are withdrawn. Subscriber node sets for that session are dropped. Announcements from other nodes are removed when no session remains connected. This node's own announcements stay and are sent again on the next handshake.
+When a session disconnects, the nodes whose selected path used it are advertised again with the path that is left, or withdrawn, as [below](#node-information). Subscribes whose source is no longer in the node table are withdrawn. Subscriber node sets for that session are dropped. Announcements from other nodes are removed when no session remains connected. This node's own announcements stay and are sent again on the next handshake.
 
 ## Node information
 
@@ -111,9 +111,9 @@ Each path hop is a packed 24-byte record: node id of the relay that forwarded th
 
 The metric written into this node's own advertisements on a session is the session metric when that value is greater than the node metric. Otherwise it is the node metric. Changing the session metric re-advertises this node and the nodes already reached through that session.
 
-A receiver stores the advertisement under the pair `(node id, session)`. It forwards the advertisement when the selected path changes, or when the selected path is this session and the advertisement itself changed. Before forwarding, it appends a hop for itself. It does not send the advertisement to the node being described, or to a node already listed in the path.
+A receiver stores the advertisement under the pair `(node id, session)`. It forwards the advertisement when the selected path changes, or when the selected path is this session and the advertisement itself changed. Before forwarding, it appends a hop for itself. It does not send the advertisement to the node being described, or to a node already listed in the path. If it had sent that node an advertisement before, it withdraws it.
 
-A withdraw names the full node information. The receiver drops the path learned on that session. The withdraw is forwarded only when no other session still reaches that node. Another path is selected for subscribers that were using the withdrawn session. Objects already on an open subgroup stream stay on the previous session until that stream ends. A new stream and a datagram use the new session.
+A withdraw names the full node information. The receiver drops the path learned on that session. If that was the selected path, the receiver selects another and advertises it, with the same rule for a node listed in it. If no session reaches the node any more, the receiver drops the announcements and subscribes that came from it and withdraws it from every peer it had advertised it to. A peer that still has a path of its own then advertises that path, followed by the announcements and subscribes it holds from the node. Subscribers that were using the withdrawn session move to the newly selected one. Objects already on an open subgroup stream stay on the previous session until that stream ends. A new stream and a datagram use the new session.
 
 `SumMetric` is the node metric plus the metric on each hop. `SumSrtt` is the sum of the hop RTT fields. A direct advertisement has `SumSrtt` 0. The RTT of the direct session is written into the hop when this node forwards the advertisement, so the next relay sees it.
 
@@ -144,7 +144,7 @@ Two namespaces share a prefix when they are in the same scope and every tuple ha
 
 An announcement advertises one track or one namespace. The originating node sets `source_node_id` to itself. Bit 0 of `flags` is set for a namespace and clear for a track. `encoding` is the publisher's MoQT draft: 16, 18, 22, or 23. A source keeps the first encoding stored for that name. An empty track name has the same hash as its namespace, and both announcements are delivered.
 
-There is no sequence number. A receiver stores the announcement by scope, full-name hash, and source. The same pair is not forwarded again. A withdraw removes that pair. A withdraw for a pair that is not stored is not forwarded.
+There is no sequence number. A receiver stores the announcement by scope, full-name hash, and source. It ignores one whose source is not in its node table. The same pair is not forwarded again. A withdraw removes that pair. A withdraw for a pair that is not stored is not forwarded.
 
 The announcement carries the namespace bytes and the name bytes, so the next relay can rebuild the name and the hashes. The full-name hash on the wire is the hash the origin computed.
 
@@ -172,7 +172,7 @@ Only the origin increments `seq`, once per advertisement and once per withdrawal
 
 A receiver compares sequences only when the epochs are equal. The unsigned distance `(received - stored) mod 65536` is newer for distances 1 through 32767, so `0` is newer than `65535`. An equal or older sequence is a delayed update and is ignored. A different epoch is ignored while the stored epoch is kept.
 
-A withdrawal carries the next sequence. The receiver keeps that sequence after the subscribe entry is gone, so a delayed older advertisement cannot restore it.
+A subscribe whose source is not in the node table is ignored. A withdrawal carries the next sequence. The receiver keeps that sequence after the subscribe entry is gone, so a delayed older advertisement cannot restore it.
 
 While the 30-second retention interval above is running, a greater sequence in the same epoch is what cancels it. A subscribe dropped because its source left the node table can be stored again if the same sequence is advertised once the source is reachable and the withdrawal flag was not set.
 
