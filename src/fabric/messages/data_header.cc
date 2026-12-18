@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "data_header.h"
+#include "fabric/byte_reader.h"
 #include <iomanip>
 
 #include "subscribe_node_set.h"
@@ -57,73 +58,43 @@ namespace moq::fabric {
             return false;
         }
 
-        auto it = serialized_data.begin();
+        header_len = serialized_data.front();
+        if (header_len > serialized_data.size()) {
+            throw std::invalid_argument("Serialized data is too short");
+        }
 
-        header_len = *it++;
-
-        if (header_len < sizeof(header_len) + sizeof(type) || header_len > serialized_data.size())
-            throw std::invalid_argument("Data header length is out of range");
-
-        type = static_cast<DataType>(*it++);
-
-        // header_len is within serialized_data, so each field read below has to be within header_len.
-        const auto require = [this](uint8_t size) {
-            if (header_len < size)
-                throw std::invalid_argument("Data header is too short for its type");
-        };
+        // Fields past the end of the header belong to the payload, so read only within it.
+        ByteReader reader(serialized_data.first(header_len));
+        reader.Read<uint8_t>();
+        type = static_cast<DataType>(reader.Read<uint8_t>());
 
         switch (type) {
             case DataType::kExistingStream:
                 break;
 
-            case DataType::kDatagram: {
-                require(kDatagramHeaderSize);
-                sns_id = ValueOf<uint32_t>({ it, it + 4 });
-                it += 4;
-
-                track_full_name_hash = ValueOf<uint64_t>({ it, it + 8 });
-                it += 8;
-
-                scope_id = ScopeId{ ValueOf<uint64_t>({ it, it + 8 }) };
-                it += 8;
-
+            case DataType::kDatagram:
+                sns_id = reader.Read<uint32_t>();
+                track_full_name_hash = reader.Read<uint64_t>();
+                scope_id = ScopeId{ reader.Read<uint64_t>() };
                 break;
-            }
 
-            case DataType::kNewStream: {
-                require(kNewStreamHeaderSize);
-                sns_id = ValueOf<uint32_t>({ it, it + 4 });
-                it += 4;
-
-                track_full_name_hash = ValueOf<uint64_t>({ it, it + 8 });
-                it += 8;
-
-                scope_id = ScopeId{ ValueOf<uint64_t>({ it, it + 8 }) };
-                it += 8;
-
-                priority = *it++;
-                ttl = ValueOf<uint32_t>({ it, it + 4 });
-                it += 4;
+            case DataType::kNewStream:
+                sns_id = reader.Read<uint32_t>();
+                track_full_name_hash = reader.Read<uint64_t>();
+                scope_id = ScopeId{ reader.Read<uint64_t>() };
+                priority = reader.Read<uint8_t>();
+                ttl = reader.Read<uint32_t>();
                 break;
-            }
 
-            default: {
+            default:
                 if (!IsChannelType(type)) {
-                    throw std::invalid_argument("Unknown data type");
+                    throw std::invalid_argument("Unknown data header type");
                 }
-                require(kChannelHeaderSize);
-
-                sns_id = ValueOf<uint32_t>({ it, it + 4 });
-                it += 4;
-
-                source_node_id = ValueOf<uint64_t>({ it, it + 8 });
-                it += 8;
-
-                priority = *it++;
-                ttl = ValueOf<uint32_t>({ it, it + 4 });
-                it += 4;
+                sns_id = reader.Read<uint32_t>();
+                source_node_id = reader.Read<uint64_t>();
+                priority = reader.Read<uint8_t>();
+                ttl = reader.Read<uint32_t>();
                 break;
-            }
         }
 
         return true;

@@ -469,7 +469,7 @@ DATA_NODE_CHANNEL {
 
 Later bytes on a channel stream are payload only.
 
-A receiver rejects a header whose `header_len` is below 2, past the end of the received bytes, or shorter than its type needs (22, 27, or 19), and a header with an unknown type. It drops a rejected datagram. For a rejected stream, it sends STOP_SENDING and ignores the stream's later bytes. The session stays up.
+A receiver rejects a header whose `header_len` is below 2, past the end of the received bytes, or shorter than its type needs (22, 27, or 19), and a header with an unknown type. It drops a rejected datagram, and a datagram whose type is not `DATA_DATAGRAM`. A rejected stream header, or a stream whose first header is neither `DATA_NEW_STREAM` nor a node channel type, drops the peer.
 
 | Data type | Header bytes |
 | --- | --- |

@@ -921,16 +921,16 @@ namespace moq::fabric {
             // from the ingress thread and waiting deadlocks when the egress thread is forwarding
             // the other direction back here.
             session->OnConnectionThread([this,
-                                          peer_session_id,
-                                          data_header,
-                                          eflags,
-                                          data,
-                                          data_offset,
-                                          is_new_stream,
-                                          stream_id,
-                                          open_attempts,
-                                          channel,
-                                          step = std::move(step)]() mutable {
+                                         peer_session_id,
+                                         data_header,
+                                         eflags,
+                                         data,
+                                         data_offset,
+                                         is_new_stream,
+                                         stream_id,
+                                         open_attempts,
+                                         channel,
+                                         step = std::move(step)]() mutable {
                 if (step.open_stream) {
                     auto opened = step.session->CreateStream(data_header.priority);
                     std::shared_ptr<QuicStream> discard;
@@ -962,9 +962,11 @@ namespace moq::fabric {
                                     entry->second.streams.erase(inserted_it);
                                 } else if (channel) {
                                     info_base_->channel_hops_[{ step.egress_id, step.stream->id }] =
-                                      ForwardingBase::ChannelHop{
-                                          peer_session_id, data_header.sns_id, stream_id, step.egress_id, step.stream->id
-                                      };
+                                      ForwardingBase::ChannelHop{ peer_session_id,
+                                                                  data_header.sns_id,
+                                                                  stream_id,
+                                                                  step.egress_id,
+                                                                  step.stream->id };
                                 }
                             }
                         }
@@ -1319,8 +1321,7 @@ namespace moq::fabric {
         {
             std::lock_guard ib_lock(info_base_->mutex_);
             session = info_base_->GetBestPeerSession(node_id).lock();
-            if (!session || session->Status() != PeerSession::StatusValue::kConnected ||
-                session->GetSessionId() == 0) {
+            if (!session || session->Status() != PeerSession::StatusValue::kConnected || session->GetSessionId() == 0) {
                 return { NodeChannelStatus::kErrorNoRoute, 0 };
             }
 
@@ -1452,9 +1453,9 @@ namespace moq::fabric {
             auto& channel = it->second;
             channel.queued_bytes += data->size();
             if (channel.ttl_ms != 0) {
-                channel.unsent.push_back({ channel.queued_bytes,
-                                           std::chrono::steady_clock::now() +
-                                             std::chrono::milliseconds(channel.ttl_ms) });
+                channel.unsent.push_back(
+                  { channel.queued_bytes,
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(channel.ttl_ms) });
             }
             ttl_ms = channel.ttl_ms;
 
@@ -3435,9 +3436,8 @@ namespace moq::fabric {
         auto found = LocatePeers(host, port);
         const bool any_exact =
           std::any_of(found.begin(), found.end(), [](const LocatedPeer& peer) { return peer.exact; });
-        std::erase_if(found, [&](const LocatedPeer& peer) {
-            return !peer.session || (any_exact ? !peer.exact : !peer.inbound);
-        });
+        std::erase_if(
+          found, [&](const LocatedPeer& peer) { return !peer.session || (any_exact ? !peer.exact : !peer.inbound); });
         return found;
     }
 

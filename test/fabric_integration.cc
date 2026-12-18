@@ -1029,18 +1029,20 @@ namespace {
 
         // The publisher sends one datagram from OnPeerSubscribe. A relay drops it when it arrives
         // before the SNS that tells the relay where to send it, so send it again until it arrives.
-        const auto deliver = [](Relay& sender, Relay& receiver, const TrackName& track, const std::vector<uint8_t>& payload) {
-            const auto id = IdOf(track);
-            const auto deadline = std::chrono::steady_clock::now() + kWait;
-            for (std::uint64_t group = 2; !receiver.WaitPayload(id, std::chrono::milliseconds(500)); ++group) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    return false;
-                }
-                sender.Send(id, DataType::kDatagram, group, payload);
-            }
-            return true;
-        };
-        REQUIRE_MESSAGE(deliver(right, left, right_track, right_payload), "timed out waiting for the right-hand object");
+        const auto deliver =
+          [](Relay& sender, Relay& receiver, const TrackName& track, const std::vector<uint8_t>& payload) {
+              const auto id = IdOf(track);
+              const auto deadline = std::chrono::steady_clock::now() + kWait;
+              for (std::uint64_t group = 2; !receiver.WaitPayload(id, std::chrono::milliseconds(500)); ++group) {
+                  if (std::chrono::steady_clock::now() >= deadline) {
+                      return false;
+                  }
+                  sender.Send(id, DataType::kDatagram, group, payload);
+              }
+              return true;
+          };
+        REQUIRE_MESSAGE(deliver(right, left, right_track, right_payload),
+                        "timed out waiting for the right-hand object");
         REQUIRE_MESSAGE(deliver(left, right, left_track, left_payload), "timed out waiting for the left-hand object");
 
         CHECK(BytesAsText(left.Payload(right_hash)) == BytesAsText(right_payload));
@@ -1113,6 +1115,12 @@ namespace {
             return handlers;
         }
 
+        bool WaitAnswered(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(mu_);
+            return cv_.wait_for(lock, timeout, [&] { return answered_; });
+        }
+
         bool WaitClosed(std::chrono::milliseconds timeout)
         {
             std::unique_lock lock(mu_);
@@ -1142,6 +1150,7 @@ namespace {
             auto handlers = control.Handlers({});
             handlers.on_ready = [this, connect = std::move(connect)] {
                 const auto stream = connection_->OpenBidirectional(0);
+                control_stream_.store(stream->id);
                 connection_->Send(stream->id, connect, false);
             };
             connection_ =
@@ -1156,25 +1165,24 @@ namespace {
             connection_->StopEndpoint();
         }
 
-        /// Send `bytes` on a new unidirectional stream and finish it.
-        void SendStream(std::vector<uint8_t> bytes)
-        {
-            connection_->Post([connection = connection_, bytes = std::move(bytes)] {
-                const auto stream = connection->OpenUnidirectional(0);
-                connection->Send(stream->id, bytes, true);
-            });
-        }
+        /// Valid once the relay has identified this dialer.
+        void SendControl(std::span<const uint8_t> bytes) { connection_->Send(control_stream_.load(), bytes, false); }
 
-        void SendDatagram(std::vector<uint8_t> bytes)
+        void SendDatagram(std::span<const uint8_t> bytes) { connection_->SendDatagram(bytes); }
+
+        /// Opens a unidirectional stream and sends `bytes` on it.
+        void SendStream(std::span<const uint8_t> bytes)
         {
-            connection_->Post(
-              [connection = connection_, bytes = std::move(bytes)] { connection->SendDatagram(bytes); });
+            const auto stream = connection_->OpenUnidirectional(0);
+            REQUIRE(stream != nullptr);
+            connection_->Send(stream->id, bytes, false);
         }
 
         RawControl control;
 
       private:
         std::shared_ptr<QuicConnection> connection_;
+        std::atomic<uint64_t> control_stream_{ 0 };
     };
 
     class RawListener
@@ -2409,15 +2417,17 @@ TEST_CASE("A receiver closes a node channel from its first data callback")
     CHECK_FALSE(listener.WaitChannelClosed(inbound_id.load(), std::chrono::milliseconds(100)).has_value());
 }
 
-TEST_CASE("A malformed data header drops only its stream or datagram")
+TEST_CASE("A relay drops malformed datagrams and keeps the peer")
 {
     const TestIdentity identity;
 
     Relay listener("edge-a", NodeType::kEdge, {}, identity);
-    RawDialer raw(identity, listener.port(), ConnectBytes("raw-bad-header"), kAlpn);
-    REQUIRE(listener.WaitIdentifiedPeer("raw-bad-header", kWait));
+    RawDialer raw(identity, listener.port(), ConnectBytes("raw-bad-dgram"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-bad-dgram", kWait));
+    const auto down = listener.PeersDown();
 
-    // Each header names a type whose fields do not fit in its length, or an unknown type.
+    // Each header names a type whose fields do not fit in its length, a type a datagram does not
+    // carry, or an unknown type.
     const std::vector<std::vector<uint8_t>> bad_headers{
         { 2, static_cast<uint8_t>(DataType::kAppData) },
         { 2, static_cast<uint8_t>(DataType::kNewStream) },
@@ -2426,18 +2436,29 @@ TEST_CASE("A malformed data header drops only its stream or datagram")
         { 1 },
     };
     for (const auto& header : bad_headers) {
-        raw.SendStream(header);
         raw.SendDatagram(header);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
-    // The listener is still running, keeps the raw peer, and carries a channel from another peer.
-    CHECK(listener.HasIdentifiedPeer("raw-bad-header"));
-    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
-    const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
-    REQUIRE(opened.status == NodeChannelStatus::kOk);
-    CHECK(dialer.SendChannel(opened.channel_id, "still up") == NodeChannelStatus::kOk);
-    CHECK(listener.WaitChannelText("still up", kWait).has_value());
+    // The raw dialer's answer does not wait on the relay's packet thread.
+    RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
+    CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad datagrams");
+    CHECK(listener.HasIdentifiedPeer("raw-bad-dgram"));
+    CHECK(listener.PeersDown() == down);
+}
+
+TEST_CASE("A relay drops a peer whose node channel header is too short")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    RawDialer raw(identity, listener.port(), ConnectBytes("raw-short-channel"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-short-channel", kWait));
+    const auto down = listener.PeersDown();
+
+    const std::vector<uint8_t> header{ 2, static_cast<uint8_t>(DataType::kAppData) };
+    raw.SendStream(header);
+
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept the peer after a short channel header");
 }
 
 TEST_CASE("Two node channels to one node are separate streams")
@@ -2693,8 +2714,10 @@ TEST_CASE("Dropping the via resets node channels at both ends in both directions
     const TestIdentity identity;
 
     Relay left("edge-left", NodeType::kEdge, {}, identity);
-    auto via = std::make_unique<Relay>(
-      "via-mid", NodeType::kVia, std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } }, identity);
+    auto via = std::make_unique<Relay>("via-mid",
+                                       NodeType::kVia,
+                                       std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } },
+                                       identity);
     Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via->port() } }, identity);
     const auto left_id = left.node().LocalNodeId();
     const auto right_id = right.node().LocalNodeId();
@@ -2731,8 +2754,10 @@ TEST_CASE("An open node channel stays on its path when a direct peer comes up")
     const TestIdentity identity;
 
     Relay left("edge-left", NodeType::kEdge, {}, identity);
-    auto via = std::make_unique<Relay>(
-      "via-mid", NodeType::kVia, std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } }, identity);
+    auto via = std::make_unique<Relay>("via-mid",
+                                       NodeType::kVia,
+                                       std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } },
+                                       identity);
     Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via->port() } }, identity);
     const auto left_id = left.node().LocalNodeId();
 
@@ -2889,4 +2914,70 @@ TEST_CASE("A node channel SNS is reused while it lingers and withdrawn after")
     CHECK_MESSAGE(listener.Publishes("edge-b") == before + 1, "the SNS was withdrawn before its linger ended");
     CHECK_MESSAGE(listener.WaitPublishes("edge-b", before, std::chrono::seconds(15)),
                   "the SNS was not withdrawn after its linger");
+}
+
+TEST_CASE("A relay survives a control message whose length wraps the size check")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-wrap"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-wrap", kWait));
+
+    // Version 1, type 11 (SNS withdrawn), length 0xFFFFFFFF. 7 + length wraps to 6 in 32 bits.
+    const std::vector<uint8_t> wrapping{ 0x01, 0x00, 0x0B, 0xFF, 0xFF, 0xFF, 0xFF };
+    attacker.SendControl(wrapping);
+
+    // Peers() waits on the relay's packet thread. The raw dialer's answer does not.
+    RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
+    CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad input");
+}
+
+TEST_CASE("A relay survives a datagram shorter than its header length")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-dgram"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-dgram", kWait));
+
+    // The header length byte claims 255 bytes.
+    const std::vector<uint8_t> datagram{ 0xFF };
+    attacker.SendDatagram(datagram);
+
+    // Peers() waits on the relay's packet thread. The raw dialer's answer does not.
+    RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
+    CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad input");
+}
+
+TEST_CASE("A relay drops a peer whose stream does not start with a new stream header")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-stream"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-stream", kWait));
+    const auto down = listener.PeersDown();
+
+    // Header length 2, type existing stream. The relay rewrites an sns_id at offset 2 of a new stream.
+    const std::vector<uint8_t> header{ 0x02, 0x01 };
+    attacker.SendStream(header);
+
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept the peer after a bad stream header");
+}
+
+TEST_CASE("A relay drops a peer that announces an oversized control message")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+
+    RawDialer attacker(identity, listener.port(), ConnectBytes("raw-large"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-large", kWait));
+    const auto down = listener.PeersDown();
+
+    // Version 1, type 11 (SNS withdrawn), length 0x7FFFFFF0. The length does not wrap the size check.
+    const std::vector<uint8_t> header{ 0x01, 0x00, 0x0B, 0x7F, 0xFF, 0xFF, 0xF0 };
+    attacker.SendControl(header);
+
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept a peer that announced 2 GiB of control data");
 }
