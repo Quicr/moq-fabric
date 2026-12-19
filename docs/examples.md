@@ -1,6 +1,6 @@
 # Example programs
 
-`examples/` builds three processes that speak the fabric protocol to each other. They do not open a Media Over QUIC (MoQ) session. A real application, such as LAPS, implements MoQ and uses the same `PeerManager` and `Delegate` calls these programs use.
+`examples/` builds four processes that speak the fabric protocol to each other. They do not open a Media Over QUIC (MoQ) session. A real application, such as LAPS, implements MoQ and uses the same `PeerManager` and `Delegate` calls these programs use.
 
 The library reference is [api.md](api.md). The wire protocol is [relay-protocol.md](relay-protocol.md).
 
@@ -9,6 +9,7 @@ The library reference is [api.md](api.md). The wire protocol is [relay-protocol.
 | `moq_fabric_relay` | `examples/relay.cc` | Edge, via, or stub. Forwards announces, subscribes, and objects. |
 | `moq_fabric_producer` | `examples/producer.cc` | Stub that dials a relay, announces one track, and publishes datagrams when a peer subscribes. |
 | `moq_fabric_subscriber` | `examples/subscriber.cc` | Stub that dials a relay, subscribes to one track, and prints objects. |
+| `moq_fabric_peer` | `examples/peer.cc` | Run twice. The two runs open a node channel to each other and exchange lines both ways, directly or through relays. |
 
 Shared command-line parsing, certificate checks, and `Config` setup live in `examples/example_util.cc`.
 
@@ -16,10 +17,10 @@ Shared command-line parsing, certificate checks, and `Config` setup live in `exa
 
 ```sh
 cmake -S . -B build
-cmake --build build --target moq_fabric_relay moq_fabric_producer moq_fabric_subscriber
+cmake --build build --target moq_fabric_relay moq_fabric_producer moq_fabric_subscriber moq_fabric_peer
 ```
 
-The binaries are `build/examples/moq_fabric_relay`, `build/examples/moq_fabric_producer`, and `build/examples/moq_fabric_subscriber`. `make build` builds them together with the library and tests. `--help` or `-h` prints the flags for that binary.
+The binaries are `build/examples/moq_fabric_relay`, `build/examples/moq_fabric_producer`, `build/examples/moq_fabric_subscriber`, and `build/examples/moq_fabric_peer`. `make build` builds them together with the library and tests. `--help` or `-h` prints the flags for that binary.
 
 ## Certificates
 
@@ -107,6 +108,91 @@ flowchart LR
 Give every process a distinct `--listen` port and a distinct `--node-id`. The numeric node id is the hash of that string. Two nodes with the same label look like the same relay.
 
 The via log shows the announce and the subscribe. It does not print `received`, because a relay does not subscribe. Objects are forwarded by the library.
+
+## Two peers talking over node channels
+
+`moq_fabric_peer` is one program you run twice. It uses node channels rather than tracks. A node channel is a unidirectional stream from one node to another node anywhere in the fabric. It has no track, announce, or subscribe. [api.md](api.md) describes the calls.
+
+One run is given the other's node. That run opens a channel to it and writes a line each second. The other run sees the new channel and opens one back. Each channel carries data one way, so the pair carries data both ways.
+
+```sh
+./build/examples/moq_fabric_peer \
+  --cert build/server-cert.pem --key build/server-key.pem \
+  --node-id alice --listen 33460
+
+./build/examples/moq_fabric_peer \
+  --cert build/server-cert.pem --key build/server-key.pem \
+  --node-id bob --listen 33461 --peer 127.0.0.1:33460 --remote alice
+```
+
+```mermaid
+flowchart LR
+  bob["peer bob :33461"] -- dials --> alice["peer alice :33460"]
+  bob -- "channel 1, bob to alice" --> alice
+  alice -- "channel 2, alice to bob" --> bob
+```
+
+`--remote alice` names a directly connected peer by its `--node-id` label. Bob waits until that peer is up, then opens the channel. The logs show each run opening its channel and the lines going both ways:
+
+```text
+[bob] [info] peer bob node id 48570.56359:40352.2840 listening on 33461
+[bob] [info] peer up session 1
+[bob] [info] opened channel 1 to alice
+[bob] [info] sent "hello from bob 1" on channel 1 to alice
+[bob] [info] channel 2 opened by alice
+[bob] [info] received "hello from alice 1" on channel 2 from alice
+
+[alice] [info] peer alice node id 42774.27441:28874.1032 listening on 33460
+[alice] [info] peer up session 1
+[alice] [info] channel 1 opened by bob
+[alice] [info] received "hello from bob 1" on channel 1 from bob
+[alice] [info] opened channel 2 to bob
+[alice] [info] sent "hello from alice 1" on channel 2 to bob
+```
+
+Channel ids are local to each node. Bob's channel 1 is alice's channel 1 only by chance.
+
+Stop bob with Ctrl-C and the two close events show:
+
+```text
+[bob] [info] finished channel 1 to alice
+[alice] [info] channel 1 from bob finished
+[alice] [info] peer down session 1
+[alice] [info] channel 2 to bob was reset
+```
+
+Bob finishes the channel he opened, so alice sees a clean finish. Alice's channel to bob is reset when the session goes away. Start bob again and both channels are opened again, with new ids.
+
+### Through a relay
+
+A channel reaches any node in the fabric, not only a direct peer. `--remote` only searches the direct peers, so through a relay, give the target's numeric node id with `--remote-id`. Each run prints its id on its first line.
+
+```sh
+./build/examples/moq_fabric_relay \
+  --cert build/server-cert.pem --key build/server-key.pem \
+  --listen 33434 --node-id edge
+
+./build/examples/moq_fabric_peer \
+  --cert build/server-cert.pem --key build/server-key.pem \
+  --node-id alice --listen 33460 --peer 127.0.0.1:33434
+# [alice] [info] peer alice node id 42774.27441:28874.1032 listening on 33460
+
+./build/examples/moq_fabric_peer \
+  --cert build/server-cert.pem --key build/server-key.pem \
+  --node-id bob --listen 33461 --peer 127.0.0.1:33434 --remote-id 42774.27441:28874.1032
+```
+
+```mermaid
+flowchart LR
+  alice["peer alice :33460"] -- dials --> edge["relay edge :33434"]
+  bob["peer bob :33461"] -- dials --> edge
+  bob -. "channel to alice" .-> alice
+  alice -. "channel to bob" .-> bob
+```
+
+The relay forwards both channels. Its delegate gets no channel callbacks, because neither channel is addressed to it. Alice is not told bob's id. She opens her channel back to the node that opened one to her. The two ends are not direct peers, so their logs name each other by numeric id.
+
+The id is a hash of the `--node-id` label, so it stays the same across restarts. Copy it from the other run's log rather than computing it.
 
 ## A stub relay
 
@@ -306,6 +392,64 @@ peers.Subscribe(track, params);
 
 `OnPeerTrack` logs when the matching track is announced or withdrawn. The subscribe is already in place, so the callback does not call `Subscribe` again. `UpdateSubscribe` would be the call that changes parameters of an existing subscribe.
 
+## moq_fabric_peer
+
+Opens node channels and writes a line on each one every interval. Run it twice, with one run given the other's node, to send data both ways.
+
+```text
+moq_fabric_peer --cert FILE --key FILE [--node-id ID] [--listen PORT]
+                 [--peer HOST:PORT]... [--remote ID] [--remote-id N]
+                 [--interval-ms N] [--payload TEXT] [--ttl-ms N]
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--cert`, `--key` | required | Same certificate rules as the relay. |
+| `--node-id` | `peer` | Contact label. Give each run a different one. |
+| `--listen` | `33460` | UDP port. Give each run on one host a different one. |
+| `--peer` | none | `host:port` to dial. Leave it out on the run that only listens. Repeat to dial more than one. |
+| `--remote` | none | `--node-id` label of a directly connected peer to open a channel to. |
+| `--remote-id` | none | Numeric node id to open a channel to, as `a.b:c.d` from the other run's first log line, or as a plain number. Reaches a node through relays. |
+| `--interval-ms` | `1000` | Delay between lines. From 1 to 600000. |
+| `--payload` | `hello from <node id>` | Line text. A space and a sequence number are appended. It must not contain a newline. |
+| `--ttl-ms` | `0` | TTL passed to `CreateNodeChannel`. A line not sent within that many milliseconds resets the channel. `0` is no limit. |
+
+Without `--remote` or `--remote-id`, a run opens no channel of its own. It only answers channels opened to it. `--namespace`, `--track`, `--scope`, and `--type` are rejected. The node type is always `kEdge`, because a run can be dialed by the other run or by a relay.
+
+### How the peer uses the API
+
+`main` checks the certificate, constructs `PeerApp` and `PeerManager`, calls `SetDelegate`, and starts the send thread. There is no `Announce` or `Subscribe`. A channel needs only a route to the target node.
+
+Each interval the send thread first opens any channel it is missing. The targets are:
+
+- the direct peer whose contact equals `--remote`, found in `Peers()`
+- the `--remote-id` node
+- every node that has opened a channel to this run
+
+```cpp
+const auto opened = peers->CreateNodeChannel(node_id, moq::fabric::DataType::kAppData, /*priority=*/5, ttl_ms);
+```
+
+`kErrorNoRoute` means the node is not reachable yet, and the thread tries again next interval. On `kOk` it keeps `opened.channel_id`, and the first write is the line `moq-fabric-peer/1`. `kAppData` tells the receiver only that the application defines the bytes. That first line names the application protocol, and the receiver closes a channel that starts with anything else.
+
+The thread then writes one line to every open channel with `SendToNodeChannel`. Each write is queued in order on the channel's stream. A channel can close before the thread records it, for example with a short `--ttl-ms`, and then no `OnPeerChannelClosed` reaches the peer for it. A write that returns `kErrorNotFound` makes the thread forget that channel, so the next interval opens a new one.
+
+The send thread also reads `Peers()` each interval to remember the contact label of each direct peer for log lines. The receive callbacks only read those labels, so they make no `PeerManager` query.
+
+`OnPeerChannelData` runs on the target. `is_new_channel` is true on the first call for a channel, and `source_node_id` is the node that opened it. The peer remembers that node so the send thread opens a channel back. The bytes are a stream. One write can arrive in pieces, or two writes together, so the callback buffers per `channel_id` and logs whole lines.
+
+`OnPeerChannelClosed` runs for both kinds of channel:
+
+| Channel | Why it closed | `reset` | What the peer does |
+| --- | --- | --- | --- |
+| One it opened | The receiver stopped it, the TTL ran out, or the path was lost | always true | Forgets the channel. The send thread opens a new one when the node is reachable again. An id it has not recorded yet is ignored here and caught by the next write. |
+| One opened to it | The sender called `CloseNodeChannel` | false | Forgets the channel and stops answering that node. |
+| One opened to it | The sender reset it, or the path was lost | true | The same. |
+
+Shutdown calls `CloseNodeChannel(channel_id)` on every channel this run opened. That queues a finish behind the lines already written, so the other run sees `finished` rather than a reset. `main` waits 200 ms for the finish to go out, then clears the delegate and destroys the manager. A guard declared after the manager does the same work if an exception unwinds `main`.
+
+The channel maps and the send state share one mutex. `PeerManager` calls are made after it is released.
+
 ## What crosses the relay
 
 With the producer and subscriber both dialing one edge, the library moves five kinds of information. The example logs are the application view of that path.
@@ -320,7 +464,7 @@ A via in the middle is another forwarder on that path. It logs the announce and 
 
 ## Calls these examples leave alone
 
-The binaries cover announce, subscribe, datagram `SendData`, and the delegate callbacks above. An application that implements MoQ also uses the rest of [api.md](api.md):
+The binaries cover announce, subscribe, datagram `SendData`, node channels, and the delegate callbacks above. An application that implements MoQ also uses the rest of [api.md](api.md):
 
 | Call | When an application uses it |
 | --- | --- |
@@ -332,7 +476,7 @@ The binaries cover announce, subscribe, datagram `SendData`, and the delegate ca
 | `EndSubgroup` | Finish or reset that stream. |
 | `Announcement::kNamespace` | Advertise a namespace that covers many tracks. The relay logs it through `OnPeerNamespace`. |
 
-`kControlSignaling`, `kFetchNewStream`, and `kFetchExistingStream` are on `DataType` and are not selected by `SendData`.
+`kControlSignaling`, `kFetchNewStream`, `kFetchExistingStream`, and `kAppData` are channel data types. `SendData` does not accept them. `moq_fabric_peer` opens its channels with `kAppData`.
 
 ## Failures you can hit while trying the binaries
 
@@ -344,6 +488,8 @@ The binaries cover announce, subscribe, datagram `SendData`, and the delegate ca
 | `certificate is signed with MD5 or SHA-1` | The signature is not SHA-2. |
 | `private key does not match the certificate` | `--key` is a different key, or the PEM is encrypted. |
 | `pass --peer host:port` | The producer or subscriber has nobody to dial. |
+| `--remote-id must be a.b:c.d ...` | `moq_fabric_peer` was given an id that is neither four 16-bit parts nor a plain number. |
+| No `opened channel` line on the run given `--remote` | No connected direct peer has that `--node-id` label. Through a relay, use `--remote-id`. |
 | `picoquic network thread failed to bind` | `--listen` is already taken. Pick another port. |
 | `Failed to resolve peer` | `--peer` host does not resolve. |
 | `Failed to create picoquic context; check the certificate and key files` | The library could not load the pair. The example check normally reports the specific problem first. |

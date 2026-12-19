@@ -691,6 +691,93 @@ namespace {
             return Publishes(contact) == expected;
         }
 
+        struct InboundChannel
+        {
+            std::uint64_t source{ 0 };
+            DataType type{ DataType::kAppData };
+            std::string bytes;
+            int opens{ 0 };
+        };
+
+        struct ChannelClose
+        {
+            std::uint64_t node_id{ 0 };
+            bool reset{ false };
+        };
+
+        /// Retries while no route to the node is known yet.
+        NodeChannelResult OpenChannel(std::uint64_t node_id,
+                                      DataType type,
+                                      uint32_t ttl_ms,
+                                      std::chrono::milliseconds timeout)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            NodeChannelResult result;
+            do {
+                result = node_->CreateNodeChannel(node_id, type, 5, ttl_ms);
+                if (result.status != NodeChannelStatus::kErrorNoRoute) {
+                    return result;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            } while (std::chrono::steady_clock::now() < deadline);
+            return result;
+        }
+
+        NodeChannelStatus SendChannel(std::uint64_t channel_id, std::string_view text)
+        {
+            return node_->SendToNodeChannel(channel_id, std::make_shared<const std::vector<uint8_t>>(Bytes(text)));
+        }
+
+        /// Id of the inbound channel whose bytes so far equal `text`.
+        std::optional<std::uint64_t> WaitChannelText(std::string_view text, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            std::optional<std::uint64_t> found;
+            app_.cv.wait_for(lock, timeout, [&] {
+                for (const auto& [id, channel] : app_.channels) {
+                    if (channel.bytes == text) {
+                        found = id;
+                        return true;
+                    }
+                }
+                return false;
+            });
+            return found;
+        }
+
+        InboundChannel Inbound(std::uint64_t channel_id)
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.channels.at(channel_id);
+        }
+
+        std::size_t InboundChannelCount()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.channels.size();
+        }
+
+        /// Runs inside OnPeerChannelData with the bytes received so far. Set it before the peers connect.
+        void OnChannelData(std::function<void(std::uint64_t source, const std::string& bytes)> hook)
+        {
+            app_.on_channel_data = std::move(hook);
+        }
+
+        /// Runs inside the first OnPeerChannelData of each inbound channel. Set it before the peers connect.
+        void OnChannelOpen(std::function<void(std::uint64_t channel_id)> hook)
+        {
+            app_.on_channel_open = std::move(hook);
+        }
+
+        std::optional<ChannelClose> WaitChannelClosed(std::uint64_t channel_id, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock lock(app_.mu);
+            if (!app_.cv.wait_for(lock, timeout, [&] { return app_.channel_closes.contains(channel_id); })) {
+                return std::nullopt;
+            }
+            return app_.channel_closes.at(channel_id);
+        }
+
         std::string Debug()
         {
             std::lock_guard lock(app_.mu);
@@ -721,6 +808,48 @@ namespace {
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
+            std::map<std::uint64_t, InboundChannel> channels;
+            std::map<std::uint64_t, ChannelClose> channel_closes;
+            std::function<void(std::uint64_t, const std::string&)> on_channel_data;
+            std::function<void(std::uint64_t)> on_channel_open;
+
+            void OnPeerChannelData(std::uint64_t source_node_id,
+                                   std::uint64_t channel_id,
+                                   DataType type,
+                                   bool is_new_channel,
+                                   std::shared_ptr<const std::vector<uint8_t>> data) override
+            {
+                std::string bytes;
+                {
+                    std::lock_guard lock(mu);
+                    auto& channel = channels[channel_id];
+                    channel.source = source_node_id;
+                    channel.type = type;
+                    if (is_new_channel) {
+                        ++channel.opens;
+                    }
+                    if (data) {
+                        channel.bytes.append(data->begin(), data->end());
+                    }
+                    bytes = channel.bytes;
+                }
+                cv.notify_all();
+                if (is_new_channel && on_channel_open) {
+                    on_channel_open(channel_id);
+                }
+                if (on_channel_data) {
+                    on_channel_data(source_node_id, bytes);
+                }
+            }
+
+            void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool reset) override
+            {
+                {
+                    std::lock_guard lock(mu);
+                    channel_closes[channel_id] = ChannelClose{ node_id, reset };
+                }
+                cv.notify_all();
+            }
 
             bool HasTrack(const TrackName& name) const
             {
@@ -898,8 +1027,23 @@ namespace {
         left.Subscribe(right_track);
         right.Subscribe(left_track);
 
-        REQUIRE_MESSAGE(left.WaitPayload(right_hash, kWait), "timed out waiting for the right-hand object");
-        REQUIRE_MESSAGE(right.WaitPayload(left_hash, kWait), "timed out waiting for the left-hand object");
+        // The publisher sends one datagram from OnPeerSubscribe. A relay drops it when it arrives
+        // before the SNS that tells the relay where to send it, so send it again until it arrives.
+        const auto deliver =
+          [](Relay& sender, Relay& receiver, const TrackName& track, const std::vector<uint8_t>& payload) {
+              const auto id = IdOf(track);
+              const auto deadline = std::chrono::steady_clock::now() + kWait;
+              for (std::uint64_t group = 2; !receiver.WaitPayload(id, std::chrono::milliseconds(500)); ++group) {
+                  if (std::chrono::steady_clock::now() >= deadline) {
+                      return false;
+                  }
+                  sender.Send(id, DataType::kDatagram, group, payload);
+              }
+              return true;
+          };
+        REQUIRE_MESSAGE(deliver(right, left, right_track, right_payload),
+                        "timed out waiting for the right-hand object");
+        REQUIRE_MESSAGE(deliver(left, right, left_track, left_payload), "timed out waiting for the left-hand object");
 
         CHECK(BytesAsText(left.Payload(right_hash)) == BytesAsText(right_payload));
         CHECK(BytesAsText(right.Payload(left_hash)) == BytesAsText(left_payload));
@@ -1252,19 +1396,19 @@ TEST_CASE("Subscribe callbacks keep the order of the changes")
 
 TEST_CASE("Another thread can call the peer manager during a subscribe callback from a local announce")
 {
-    // The subscribe arrives first, so the publisher's own announce reports it on the announcing thread.
+    // The subscribe arrives first, so the publisher's own announce reports it. That runs on the
+    // announcing thread, or on the network thread when it is still reporting the first subscribe.
     const TestIdentity identity;
 
     const auto track = MakeTrack("edge-pub", "live");
     const auto id = IdOf(track);
-    const auto announcing = std::this_thread::get_id();
     std::atomic<bool> armed{ false };
     std::promise<bool> reported;
     std::future<bool> call;
 
     Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
     publisher.OnSubscribeChange([&](bool subscribe) {
-        if (!subscribe || std::this_thread::get_id() != announcing || !armed.exchange(false)) {
+        if (!subscribe || !armed.exchange(false)) {
             return;
         }
         call = std::async(std::launch::async, [&] { return publisher.HasSubscribers(id); });
@@ -1725,6 +1869,79 @@ TEST_CASE("An accepted peer added by address is dialed when its inbound session 
     Exchange(a, MakeTrack("edge-a", "object"), Bytes("from-a"), b, MakeTrack("edge-b", "object"), Bytes("from-b"));
 }
 
+TEST_CASE("An admin call on one peer address leaves the other sessions from that host")
+{
+    // up <--dial-- hub <--dial-- down, all on 127.0.0.1. Hub's session from down is accepted, so its
+    // port is down's source port. An admin call on up's listen port must not touch it, and an admin
+    // call on down's source port must touch only that session.
+    const TestIdentity identity;
+
+    Relay up("edge-up", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, { { "127.0.0.1", up.port() } }, identity);
+    Relay down("edge-down", NodeType::kEdge, { { "127.0.0.1", hub.port() } }, identity);
+    REQUIRE(hub.WaitConnectedTo("edge-up", PeerOrigin::kDialed, kWait));
+    REQUIRE(hub.WaitConnectedTo("edge-down", PeerOrigin::kAccepted, kWait));
+
+    const auto snapshot_of = [&](const std::string& contact) {
+        for (const auto& peer : hub.node().Peers()) {
+            if (peer.identified && peer.contact == contact && peer.status == PeerLinkStatus::kConnected) {
+                return peer;
+            }
+        }
+        return PeerSnapshot{};
+    };
+    const auto up_before = snapshot_of("edge-up");
+    const auto down_before = snapshot_of("edge-down");
+    REQUIRE(up_before.session_id != 0);
+    REQUIRE(down_before.session_id != 0);
+    const int up_down = up.PeersDown();
+    const int down_down = down.PeersDown();
+
+    SUBCASE("restarting the dialed peer")
+    {
+        const auto restarted = hub.Restart("127.0.0.1", up.port());
+        REQUIRE_MESSAGE(restarted.ok, restarted.message);
+        CHECK(restarted.message == "Restarted peer 127.0.0.1:" + std::to_string(up.port()));
+        REQUIRE(up.WaitPeersDown(up_down + 1, kWait));
+        REQUIRE(hub.WaitConnectedTo("edge-up", PeerOrigin::kDialed, kWait));
+    }
+    SUBCASE("removing the dialed peer")
+    {
+        const auto removed = hub.Remove("127.0.0.1", up.port());
+        REQUIRE_MESSAGE(removed.ok, removed.message);
+        REQUIRE(up.WaitPeersDown(up_down + 1, kWait));
+    }
+    SUBCASE("setting the dialed peer metric")
+    {
+        const auto raised = hub.SetMetric("127.0.0.1", up.port(), 700);
+        REQUIRE_MESSAGE(raised.ok, raised.message);
+        REQUIRE(hub.WaitPeer([](const PeerSnapshot& peer) { return peer.contact == "edge-up" && peer.metric == 700; },
+                             kWait));
+        CHECK(snapshot_of("edge-down").metric == down_before.metric);
+    }
+    SUBCASE("restarting the accepted peer by the address Peers reports")
+    {
+        const auto restarted = hub.Restart(down_before.host, down_before.port);
+        REQUIRE_MESSAGE(restarted.ok, restarted.message);
+        CHECK(restarted.message.find("accepted as inbound") != std::string::npos);
+        REQUIRE(down.WaitPeersDown(down_down + 1, kWait));
+        REQUIRE(hub.WaitPeer(
+          [&](const PeerSnapshot& peer) {
+              return peer.contact == "edge-down" && peer.status == PeerLinkStatus::kConnected &&
+                     peer.session_id != down_before.session_id;
+          },
+          kWait));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(up.PeersDown() == up_down);
+        CHECK(snapshot_of("edge-up").session_id == up_before.session_id);
+        return;
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(down.PeersDown() == down_down);
+    CHECK(snapshot_of("edge-down").session_id == down_before.session_id);
+}
+
 TEST_CASE("Peers reports origin, address, and RTT for both ends")
 {
     const TestIdentity identity;
@@ -2045,7 +2262,9 @@ TEST_CASE("Scopes that publish the same name reach only their own subscribers")
 TEST_CASE("A local announce reports only subscribes in its own scope")
 {
     // The subscribe arrives first. Each later announce reports the stored subscribes it matches
-    // by namespace prefix, on the calling thread, before Announce returns.
+    // by namespace prefix. Subscribe callbacks run in order on one thread at a time, so when the
+    // network thread is still reporting the first subscribe, it also reports the announce's after
+    // Announce returns.
     const TestIdentity identity;
     Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
     Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", publisher.port() } }, identity);
@@ -2056,11 +2275,13 @@ TEST_CASE("A local announce reports only subscribes in its own scope")
     const auto reported = publisher.SubscribeCount(id_1);
 
     publisher.PublishNamespace(MakeTrack("a", "", 2));
-    CHECK_EQ(publisher.SubscribeCount(id_1), reported);
-    CHECK_EQ(publisher.SubscribeCount(TrackId{ ScopeId{ 2 }, id_1.hash }), 0);
-
     publisher.PublishNamespace(MakeTrack("a", "", 1));
+
+    // The scope 1 report comes after any scope 2 report, so once it is in, a wrong one would be too.
+    CHECK_MESSAGE(publisher.WaitSubscribeCount(id_1, reported + 1, kWait),
+                  "the scope 1 announce did not report the stored subscribe");
     CHECK_EQ(publisher.SubscribeCount(id_1), reported + 1);
+    CHECK_EQ(publisher.SubscribeCount(TrackId{ ScopeId{ 2 }, id_1.hash }), 0);
 }
 
 TEST_CASE("Namespaces with the same tuples in two scopes are separate")
@@ -2124,6 +2345,575 @@ TEST_CASE("Data from a session the engine no longer holds is dropped")
     const auto data = std::make_shared<const std::vector<uint8_t>>(Bytes("orphan"));
     const DataHeader header(1, 0xabc, DataType::kNewStream);
     CHECK_NOTHROW(engine.ForwardPeerData(12345, true, 3, header, data, 0, SendFlags{ true, false }));
+}
+
+TEST_CASE("A node channel crosses a via and finishes cleanly")
+{
+    // left (edge) <--dial-- via (kVia) <--dial-- right (edge). No track is announced or subscribed.
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto left_id = left.node().LocalNodeId();
+    const auto opened = right.OpenChannel(left_id, DataType::kAppData, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(opened.channel_id != 0);
+
+    CHECK(right.SendChannel(opened.channel_id, "hello ") == NodeChannelStatus::kOk);
+    CHECK(right.SendChannel(opened.channel_id, "channel") == NodeChannelStatus::kOk);
+    CHECK(right.node().CloseNodeChannel(opened.channel_id) == NodeChannelStatus::kOk);
+
+    const auto inbound = left.WaitChannelText("hello channel", kWait);
+    REQUIRE_MESSAGE(inbound.has_value(), "left did not receive the channel bytes");
+    const auto info = left.Inbound(*inbound);
+    CHECK(info.source == right.node().LocalNodeId());
+    CHECK(info.type == DataType::kAppData);
+    CHECK(info.opens == 1);
+
+    const auto closed = left.WaitChannelClosed(*inbound, kWait);
+    REQUIRE_MESSAGE(closed.has_value(), "left did not see the channel finish");
+    CHECK(closed->node_id == right.node().LocalNodeId());
+    CHECK_FALSE(closed->reset);
+
+    CHECK(via.InboundChannelCount() == 0);
+    // The sender closed the channel itself, so it gets no callback and the id is gone.
+    CHECK_FALSE(right.WaitChannelClosed(opened.channel_id, std::chrono::milliseconds(200)).has_value());
+    CHECK(right.SendChannel(opened.channel_id, "late") == NodeChannelStatus::kErrorNotFound);
+    CHECK(right.node().CloseNodeChannel(opened.channel_id) == NodeChannelStatus::kErrorNotFound);
+}
+
+TEST_CASE("A receiver closes a node channel from its first data callback")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    std::atomic<int> close_status{ -1 };
+    std::atomic<std::uint64_t> inbound_id{ 0 };
+    std::atomic<std::size_t> first_bytes{ 0 };
+    listener.OnChannelOpen([&](std::uint64_t channel_id) {
+        inbound_id = channel_id;
+        first_bytes = listener.Inbound(channel_id).bytes.size();
+        close_status = static_cast<int>(listener.node().CloseNodeChannel(channel_id));
+    });
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+
+    const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(dialer.SendChannel(opened.channel_id, "hello") == NodeChannelStatus::kOk);
+
+    REQUIRE_MESSAGE(dialer.WaitChannelClosed(opened.channel_id, kWait).has_value(),
+                    "the close from the first callback did not stop the sender");
+    CHECK(close_status.load() == static_cast<int>(NodeChannelStatus::kOk));
+    CHECK(dialer.SendChannel(opened.channel_id, " more") == NodeChannelStatus::kErrorNotFound);
+
+    // The first callback may carry only the header. Nothing after it is delivered.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto inbound = listener.Inbound(inbound_id.load());
+    CHECK_MESSAGE(inbound.bytes.size() == first_bytes.load(), "the receiver got bytes after it closed the channel");
+    CHECK(inbound.opens == 1);
+    CHECK(listener.node().CloseNodeChannel(inbound_id.load()) == NodeChannelStatus::kErrorNotFound);
+    CHECK_FALSE(listener.WaitChannelClosed(inbound_id.load(), std::chrono::milliseconds(100)).has_value());
+}
+
+TEST_CASE("A relay drops malformed datagrams and keeps the peer")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    RawDialer raw(identity, listener.port(), ConnectBytes("raw-bad-dgram"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-bad-dgram", kWait));
+    const auto down = listener.PeersDown();
+
+    // Each header names a type whose fields do not fit in its length, a type a datagram does not
+    // carry, or an unknown type.
+    const std::vector<std::vector<uint8_t>> bad_headers{
+        { 2, static_cast<uint8_t>(DataType::kAppData) },
+        { 2, static_cast<uint8_t>(DataType::kNewStream) },
+        { 2, static_cast<uint8_t>(DataType::kDatagram) },
+        { 2, 0x7f },
+        { 1 },
+    };
+    for (const auto& header : bad_headers) {
+        raw.SendDatagram(header);
+    }
+
+    // The raw dialer's answer does not wait on the relay's packet thread.
+    RawDialer next(identity, listener.port(), ConnectBytes("raw-next"), kAlpn);
+    CHECK_MESSAGE(next.control.WaitAnswered(kWait), "the relay did not answer a CONNECT after the bad datagrams");
+    CHECK(listener.HasIdentifiedPeer("raw-bad-dgram"));
+    CHECK(listener.PeersDown() == down);
+}
+
+TEST_CASE("A relay drops a peer whose node channel header is too short")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    RawDialer raw(identity, listener.port(), ConnectBytes("raw-short-channel"), kAlpn);
+    REQUIRE(listener.WaitIdentifiedPeer("raw-short-channel", kWait));
+    const auto down = listener.PeersDown();
+
+    const std::vector<uint8_t> header{ 2, static_cast<uint8_t>(DataType::kAppData) };
+    raw.SendStream(header);
+
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept the peer after a short channel header");
+}
+
+TEST_CASE("Two node channels to one node are separate streams")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+
+    const auto target = listener.node().LocalNodeId();
+    const auto first = dialer.OpenChannel(target, DataType::kAppData, 0, kWait);
+    REQUIRE(first.status == NodeChannelStatus::kOk);
+    const auto second = dialer.OpenChannel(target, DataType::kControlSignaling, 0, kWait);
+    REQUIRE(second.status == NodeChannelStatus::kOk);
+    CHECK(first.channel_id != second.channel_id);
+
+    CHECK(dialer.SendChannel(first.channel_id, "first") == NodeChannelStatus::kOk);
+    CHECK(dialer.SendChannel(second.channel_id, "second") == NodeChannelStatus::kOk);
+
+    const auto in_first = listener.WaitChannelText("first", kWait);
+    const auto in_second = listener.WaitChannelText("second", kWait);
+    REQUIRE(in_first.has_value());
+    REQUIRE(in_second.has_value());
+    CHECK(*in_first != *in_second);
+    CHECK(listener.Inbound(*in_first).type == DataType::kAppData);
+    CHECK(listener.Inbound(*in_second).type == DataType::kControlSignaling);
+
+    CHECK(dialer.node().CloseNodeChannel(first.channel_id, /*reset=*/true) == NodeChannelStatus::kOk);
+    const auto reset = listener.WaitChannelClosed(*in_first, kWait);
+    REQUIRE(reset.has_value());
+    CHECK(reset->reset);
+
+    // The other channel to the same node is still open.
+    CHECK(dialer.SendChannel(second.channel_id, " more") == NodeChannelStatus::kOk);
+    REQUIRE(listener.WaitChannelText("second more", kWait).has_value());
+    CHECK_FALSE(listener.WaitChannelClosed(*in_second, std::chrono::milliseconds(100)).has_value());
+}
+
+TEST_CASE("Closing a node channel on the receiver resets it on the sender through a via")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+
+    const auto opened = left.OpenChannel(right.node().LocalNodeId(), DataType::kControlSignaling, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(left.SendChannel(opened.channel_id, "ping") == NodeChannelStatus::kOk);
+
+    const auto inbound = right.WaitChannelText("ping", kWait);
+    REQUIRE(inbound.has_value());
+    CHECK(right.node().CloseNodeChannel(*inbound) == NodeChannelStatus::kOk);
+
+    const auto closed = left.WaitChannelClosed(opened.channel_id, kWait);
+    REQUIRE_MESSAGE(closed.has_value(), "the stop on the receiver did not reach the sender");
+    CHECK(closed->node_id == right.node().LocalNodeId());
+    CHECK(closed->reset);
+    CHECK(left.SendChannel(opened.channel_id, "pong") == NodeChannelStatus::kErrorNotFound);
+
+    // The receiver closed it, so it gets no callback for its own close.
+    CHECK_FALSE(right.WaitChannelClosed(*inbound, std::chrono::milliseconds(200)).has_value());
+}
+
+TEST_CASE("Node channel data that misses its TTL resets the channel")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+
+    const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 1, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+
+    // Far more than the stream flow-control window can carry in one millisecond.
+    auto bulk = std::make_shared<const std::vector<uint8_t>>(8u << 20, 0x5a);
+    CHECK(dialer.node().SendToNodeChannel(opened.channel_id, bulk) == NodeChannelStatus::kOk);
+
+    const auto closed = dialer.WaitChannelClosed(opened.channel_id, kWait);
+    REQUIRE_MESSAGE(closed.has_value(), "the sender did not reset the channel after its TTL");
+    CHECK(closed->node_id == listener.node().LocalNodeId());
+    CHECK(closed->reset);
+    CHECK(dialer.SendChannel(opened.channel_id, "late") == NodeChannelStatus::kErrorNotFound);
+}
+
+TEST_CASE("Node channel calls report bad arguments")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+    REQUIRE(dialer.WaitConnectedTo("edge-a", PeerOrigin::kDialed, kWait));
+
+    auto& node = dialer.node();
+    const auto target = listener.node().LocalNodeId();
+    for (const auto type : { DataType::kDatagram, DataType::kNewStream, DataType::kExistingStream }) {
+        CHECK(node.CreateNodeChannel(target, type, 1, 0).status == NodeChannelStatus::kErrorInvalidDataType);
+    }
+    CHECK(node.CreateNodeChannel(node.LocalNodeId(), DataType::kAppData, 1, 0).status ==
+          NodeChannelStatus::kErrorNoRoute);
+    CHECK(node.CreateNodeChannel(0x1234, DataType::kAppData, 1, 0).status == NodeChannelStatus::kErrorNoRoute);
+    CHECK(node.CloseNodeChannel(999999) == NodeChannelStatus::kErrorNotFound);
+    CHECK(dialer.SendChannel(999999, "x") == NodeChannelStatus::kErrorNotFound);
+}
+
+namespace {
+
+    struct DeliveredChannel
+    {
+        std::uint64_t channel_id{ 0 };
+        std::uint64_t inbound_id{ 0 };
+    };
+
+    /// Opens channels until one delivers its bytes. A channel opened while a relay on the path is
+    /// still rebuilding its forwarding can lose them, so a single attempt is not enough after churn.
+    std::optional<DeliveredChannel> OpenUntilDelivered(Relay& sender, Relay& receiver, std::string_view prefix)
+    {
+        const auto target = receiver.node().LocalNodeId();
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
+            const auto opened = sender.OpenChannel(target, DataType::kAppData, 0, kWait);
+            if (opened.status != NodeChannelStatus::kOk) {
+                return std::nullopt;
+            }
+            const auto text = std::string(prefix) + "-" + std::to_string(attempt);
+            sender.SendChannel(opened.channel_id, text);
+            if (const auto inbound = receiver.WaitChannelText(text, std::chrono::milliseconds(300))) {
+                return DeliveredChannel{ opened.channel_id, *inbound };
+            }
+            sender.node().CloseNodeChannel(opened.channel_id, /*reset=*/true);
+        }
+        return std::nullopt;
+    }
+
+    bool WaitPublishesAtLeast(Relay& relay,
+                              const std::string& contact,
+                              std::uint64_t minimum,
+                              std::chrono::milliseconds timeout)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (relay.Publishes(contact) < minimum && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return relay.Publishes(contact) >= minimum;
+    }
+
+} // namespace
+
+TEST_CASE("A node channel crosses two vias both ways")
+{
+    // a (edge) <-- via-1 <-- via-2 <-- b (edge)
+    const TestIdentity identity;
+
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay via1("via-1", NodeType::kVia, { { "127.0.0.1", a.port() } }, identity);
+    Relay via2("via-2", NodeType::kVia, { { "127.0.0.1", via1.port() } }, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", via2.port() } }, identity);
+    const auto a_id = a.node().LocalNodeId();
+    const auto b_id = b.node().LocalNodeId();
+
+    SUBCASE("the sender finishes it")
+    {
+        const auto opened = b.OpenChannel(a_id, DataType::kAppData, 0, kWait);
+        REQUIRE(opened.status == NodeChannelStatus::kOk);
+        CHECK(b.SendChannel(opened.channel_id, "over ") == NodeChannelStatus::kOk);
+        CHECK(b.SendChannel(opened.channel_id, "two vias") == NodeChannelStatus::kOk);
+        CHECK(b.node().CloseNodeChannel(opened.channel_id) == NodeChannelStatus::kOk);
+
+        const auto inbound = a.WaitChannelText("over two vias", kWait);
+        REQUIRE_MESSAGE(inbound.has_value(), "a did not receive the channel bytes over three hops");
+        CHECK(a.Inbound(*inbound).source == b_id);
+        CHECK(a.Inbound(*inbound).opens == 1);
+        const auto closed = a.WaitChannelClosed(*inbound, kWait);
+        REQUIRE_MESSAGE(closed.has_value(), "the finish did not cross both vias");
+        CHECK(closed->node_id == b_id);
+        CHECK_FALSE(closed->reset);
+    }
+
+    SUBCASE("the receiver stops it")
+    {
+        const auto opened = a.OpenChannel(b_id, DataType::kControlSignaling, 0, kWait);
+        REQUIRE(opened.status == NodeChannelStatus::kOk);
+        CHECK(a.SendChannel(opened.channel_id, "ping") == NodeChannelStatus::kOk);
+
+        const auto inbound = b.WaitChannelText("ping", kWait);
+        REQUIRE_MESSAGE(inbound.has_value(), "b did not receive the channel bytes over three hops");
+        CHECK(b.node().CloseNodeChannel(*inbound) == NodeChannelStatus::kOk);
+
+        const auto closed = a.WaitChannelClosed(opened.channel_id, kWait);
+        REQUIRE_MESSAGE(closed.has_value(), "the stop on the receiver did not cross both vias");
+        CHECK(closed->node_id == b_id);
+        CHECK(closed->reset);
+        CHECK(a.SendChannel(opened.channel_id, "pong") == NodeChannelStatus::kErrorNotFound);
+    }
+
+    CHECK(via1.InboundChannelCount() == 0);
+    CHECK(via2.InboundChannelCount() == 0);
+}
+
+TEST_CASE("Restarting a session on a node channel's path resets both ends")
+{
+    // left --dial--> via <--dial-- right, with a channel from right to left. One edge restarts its
+    // session to the via. Both ends see a reset, and a new channel reaches left once the path is back.
+    const TestIdentity identity;
+
+    Relay via("via-mid", NodeType::kVia, {}, identity);
+    Relay left("edge-left", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+    const auto left_id = left.node().LocalNodeId();
+    const auto right_id = right.node().LocalNodeId();
+
+    const auto opened = right.OpenChannel(left_id, DataType::kAppData, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(right.SendChannel(opened.channel_id, "before") == NodeChannelStatus::kOk);
+    const auto inbound = left.WaitChannelText("before", kWait);
+    REQUIRE(inbound.has_value());
+
+    SUBCASE("the sender restarts its session to the via")
+    {
+        // Right loses the session that carries the channel.
+        const auto restarted = right.Restart("127.0.0.1", via.port());
+        REQUIRE_MESSAGE(restarted.ok, restarted.message);
+    }
+    SUBCASE("the target restarts its session to the via")
+    {
+        // The via loses its egress while its session from right stays up. It has to stop the sender.
+        const auto restarted = left.Restart("127.0.0.1", via.port());
+        REQUIRE_MESSAGE(restarted.ok, restarted.message);
+    }
+
+    const auto sender_closed = right.WaitChannelClosed(opened.channel_id, kWait);
+    REQUIRE_MESSAGE(sender_closed.has_value(), "the sender was not told the channel closed");
+    CHECK(sender_closed->node_id == left_id);
+    CHECK(sender_closed->reset);
+    CHECK(right.SendChannel(opened.channel_id, "late") == NodeChannelStatus::kErrorNotFound);
+
+    const auto target_closed = left.WaitChannelClosed(*inbound, kWait);
+    REQUIRE_MESSAGE(target_closed.has_value(), "the target was not told the channel closed");
+    CHECK(target_closed->node_id == right_id);
+    CHECK(target_closed->reset);
+
+    const auto restored = OpenUntilDelivered(right, left, "after");
+    REQUIRE_MESSAGE(restored.has_value(), "a new channel did not reach left after the restart");
+    CHECK(right.node().CloseNodeChannel(restored->channel_id) == NodeChannelStatus::kOk);
+    const auto finished = left.WaitChannelClosed(restored->inbound_id, kWait);
+    REQUIRE_MESSAGE(finished.has_value(), "the new channel did not finish");
+    CHECK_FALSE(finished->reset);
+    CHECK(via.InboundChannelCount() == 0);
+}
+
+TEST_CASE("Dropping the via resets node channels at both ends in both directions")
+{
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    auto via = std::make_unique<Relay>("via-mid",
+                                       NodeType::kVia,
+                                       std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } },
+                                       identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via->port() } }, identity);
+    const auto left_id = left.node().LocalNodeId();
+    const auto right_id = right.node().LocalNodeId();
+
+    const auto to_left = right.OpenChannel(left_id, DataType::kAppData, 0, kWait);
+    const auto to_right = left.OpenChannel(right_id, DataType::kAppData, 0, kWait);
+    REQUIRE(to_left.status == NodeChannelStatus::kOk);
+    REQUIRE(to_right.status == NodeChannelStatus::kOk);
+    CHECK(right.SendChannel(to_left.channel_id, "to-left") == NodeChannelStatus::kOk);
+    CHECK(left.SendChannel(to_right.channel_id, "to-right") == NodeChannelStatus::kOk);
+    const auto at_left = left.WaitChannelText("to-left", kWait);
+    const auto at_right = right.WaitChannelText("to-right", kWait);
+    REQUIRE(at_left.has_value());
+    REQUIRE(at_right.has_value());
+
+    via.reset();
+
+    for (const auto& [relay, id, peer] : { std::tuple{ &right, to_left.channel_id, left_id },
+                                           std::tuple{ &left, *at_left, right_id },
+                                           std::tuple{ &left, to_right.channel_id, right_id },
+                                           std::tuple{ &right, *at_right, left_id } }) {
+        const auto closed = relay->WaitChannelClosed(id, kWait);
+        REQUIRE_MESSAGE(closed.has_value(), "channel " << id << " was not closed when the via went away");
+        CHECK(closed->node_id == peer);
+        CHECK(closed->reset);
+    }
+}
+
+TEST_CASE("An open node channel stays on its path when a direct peer comes up")
+{
+    // left <-- via <-- right, with a channel from right to left. Right then dials left directly.
+    // The open channel stays on the via. The next channel uses the direct peer and survives the via
+    // going away.
+    const TestIdentity identity;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    auto via = std::make_unique<Relay>("via-mid",
+                                       NodeType::kVia,
+                                       std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", left.port() } },
+                                       identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via->port() } }, identity);
+    const auto left_id = left.node().LocalNodeId();
+
+    const auto old_path = right.OpenChannel(left_id, DataType::kAppData, 0, kWait);
+    REQUIRE(old_path.status == NodeChannelStatus::kOk);
+    CHECK(right.SendChannel(old_path.channel_id, "old-a") == NodeChannelStatus::kOk);
+    const auto old_inbound = left.WaitChannelText("old-a", kWait);
+    REQUIRE(old_inbound.has_value());
+    CHECK(left.Publishes("edge-right") == 0);
+
+    const auto added = right.Add("127.0.0.1", left.port());
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE(right.WaitConnectedTo("edge-left", PeerOrigin::kDialed, kWait));
+
+    // Left counts a channel SNS against the session it arrived on.
+    std::optional<std::uint64_t> direct;
+    const auto deadline = std::chrono::steady_clock::now() + kWait;
+    while (!direct && std::chrono::steady_clock::now() < deadline) {
+        const auto opened = right.OpenChannel(left_id, DataType::kAppData, 0, kWait);
+        REQUIRE(opened.status == NodeChannelStatus::kOk);
+        if (WaitPublishesAtLeast(left, "edge-right", 1, std::chrono::seconds(1))) {
+            direct = opened.channel_id;
+        } else {
+            right.node().CloseNodeChannel(opened.channel_id, /*reset=*/true);
+        }
+    }
+    REQUIRE_MESSAGE(direct.has_value(), "no new channel took the direct peer");
+
+    CHECK(right.SendChannel(old_path.channel_id, "old-b") == NodeChannelStatus::kOk);
+    REQUIRE_MESSAGE(left.WaitChannelText("old-aold-b", kWait).has_value(), "the open channel stopped on the via");
+    CHECK(right.SendChannel(*direct, "new-a") == NodeChannelStatus::kOk);
+    const auto new_inbound = left.WaitChannelText("new-a", kWait);
+    REQUIRE_MESSAGE(new_inbound.has_value(), "the new channel did not arrive on the direct peer");
+
+    via.reset();
+
+    const auto old_closed = right.WaitChannelClosed(old_path.channel_id, kWait);
+    REQUIRE_MESSAGE(old_closed.has_value(), "the channel on the via was not reset at the sender");
+    CHECK(old_closed->reset);
+    const auto old_target = left.WaitChannelClosed(*old_inbound, kWait);
+    REQUIRE_MESSAGE(old_target.has_value(), "the channel on the via was not reset at the target");
+    CHECK(old_target->reset);
+
+    CHECK(right.SendChannel(*direct, "new-b") == NodeChannelStatus::kOk);
+    REQUIRE_MESSAGE(left.WaitChannelText("new-anew-b", kWait).has_value(),
+                    "the direct channel did not survive losing the via");
+    CHECK_FALSE(right.WaitChannelClosed(*direct, std::chrono::milliseconds(200)).has_value());
+    CHECK_FALSE(left.WaitChannelClosed(*new_inbound, std::chrono::milliseconds(200)).has_value());
+}
+
+TEST_CASE("A node channel opened from a data callback sends what was queued before its stream opened")
+{
+    // a --dial--> hub --dial--> b. Hub forwards a's channel to b from inside OnPeerChannelData.
+    // That callback runs on hub's listener thread, and the session to b has its own thread, so the
+    // stream opens later. The sends and the close made in the callback wait for it.
+    const TestIdentity identity;
+
+    Relay b("edge-b", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, { { "127.0.0.1", b.port() } }, identity);
+    REQUIRE(hub.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    const auto b_id = b.node().LocalNodeId();
+    const auto hub_id = hub.node().LocalNodeId();
+
+    std::promise<std::vector<NodeChannelStatus>> forwarded;
+    std::atomic<bool> once{ false };
+    hub.OnChannelData([&](std::uint64_t, const std::string& bytes) {
+        if (bytes != "hello" || once.exchange(true)) {
+            return;
+        }
+        auto& node = hub.node();
+        const auto out = node.CreateNodeChannel(b_id, DataType::kAppData, 5, 0);
+        std::vector<NodeChannelStatus> statuses{ out.status };
+        statuses.push_back(hub.SendChannel(out.channel_id, "relayed "));
+        statuses.push_back(hub.SendChannel(out.channel_id, bytes));
+        statuses.push_back(node.CloseNodeChannel(out.channel_id));
+        forwarded.set_value(std::move(statuses));
+    });
+
+    Relay a("edge-a", NodeType::kEdge, { { "127.0.0.1", hub.port() } }, identity);
+    const auto opened = a.OpenChannel(hub_id, DataType::kAppData, 0, kWait);
+    REQUIRE(opened.status == NodeChannelStatus::kOk);
+    CHECK(a.SendChannel(opened.channel_id, "hello") == NodeChannelStatus::kOk);
+
+    auto statuses = forwarded.get_future();
+    REQUIRE_MESSAGE(statuses.wait_for(kWait) == std::future_status::ready, "hub did not see a's channel");
+    for (const auto status : statuses.get()) {
+        CHECK(status == NodeChannelStatus::kOk);
+    }
+
+    const auto inbound = b.WaitChannelText("relayed hello", kWait);
+    REQUIRE_MESSAGE(inbound.has_value(), "b did not receive what hub queued before the stream opened");
+    CHECK(b.Inbound(*inbound).source == hub_id);
+    const auto closed = b.WaitChannelClosed(*inbound, kWait);
+    REQUIRE_MESSAGE(closed.has_value(), "the close queued before the stream opened did not reach b");
+    CHECK_FALSE(closed->reset);
+}
+
+TEST_CASE("A burst of short node channels through a via all arrive and finish")
+{
+    // Each channel is opened, written, and finished without waiting. The first ones can reach the
+    // via before the SNS that tells it where to send them.
+    const TestIdentity identity;
+    constexpr int kChannels = 40;
+
+    Relay left("edge-left", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", left.port() } }, identity);
+    Relay right("edge-right", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+    const auto left_id = left.node().LocalNodeId();
+    const auto right_id = right.node().LocalNodeId();
+
+    for (int i = 0; i < kChannels; ++i) {
+        const auto opened = right.OpenChannel(left_id, DataType::kAppData, 0, kWait);
+        REQUIRE(opened.status == NodeChannelStatus::kOk);
+        CHECK(right.SendChannel(opened.channel_id, "burst-" + std::to_string(i)) == NodeChannelStatus::kOk);
+        CHECK(right.node().CloseNodeChannel(opened.channel_id) == NodeChannelStatus::kOk);
+    }
+
+    for (int i = 0; i < kChannels; ++i) {
+        const auto text = "burst-" + std::to_string(i);
+        const auto inbound = left.WaitChannelText(text, kWait);
+        REQUIRE_MESSAGE(inbound.has_value(), text << " did not arrive");
+        CHECK(left.Inbound(*inbound).source == right_id);
+        const auto closed = left.WaitChannelClosed(*inbound, kWait);
+        REQUIRE_MESSAGE(closed.has_value(), text << " did not finish");
+        CHECK_FALSE(closed->reset);
+    }
+    CHECK(left.InboundChannelCount() == kChannels);
+    CHECK(via.InboundChannelCount() == 0);
+}
+
+TEST_CASE("A node channel SNS is reused while it lingers and withdrawn after")
+{
+    const TestIdentity identity;
+
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+    REQUIRE(listener.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+    const auto target = listener.node().LocalNodeId();
+    const auto before = listener.Publishes("edge-b");
+
+    for (const auto* text : { "first", "second" }) {
+        const auto opened = dialer.OpenChannel(target, DataType::kAppData, 0, kWait);
+        REQUIRE(opened.status == NodeChannelStatus::kOk);
+        CHECK(dialer.SendChannel(opened.channel_id, text) == NodeChannelStatus::kOk);
+        const auto inbound = listener.WaitChannelText(text, kWait);
+        REQUIRE(inbound.has_value());
+        CHECK_MESSAGE(listener.Publishes("edge-b") == before + 1, text << " did not use the one channel SNS");
+        CHECK(dialer.node().CloseNodeChannel(opened.channel_id) == NodeChannelStatus::kOk);
+        REQUIRE(listener.WaitChannelClosed(*inbound, kWait).has_value());
+    }
+
+    // Past one check interval, well inside the linger.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    CHECK_MESSAGE(listener.Publishes("edge-b") == before + 1, "the SNS was withdrawn before its linger ended");
+    CHECK_MESSAGE(listener.WaitPublishes("edge-b", before, std::chrono::seconds(15)),
+                  "the SNS was not withdrawn after its linger");
 }
 
 TEST_CASE("A relay survives a control message whose length wraps the size check")

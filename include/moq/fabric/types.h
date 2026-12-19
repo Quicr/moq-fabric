@@ -69,6 +69,30 @@ namespace moq::fabric {
         kControlSignaling,
         kFetchNewStream,
         kFetchExistingStream,
+        kAppData, ///< Application data on a node channel. The data type is further signaled in the app data stream.
+    };
+
+    /// True for the types a node channel can carry. Track object types are not channel types.
+    inline constexpr bool IsChannelType(DataType type)
+    {
+        return type == DataType::kControlSignaling || type == DataType::kFetchNewStream ||
+               type == DataType::kFetchExistingStream || type == DataType::kAppData;
+    }
+
+    /// Result of a node channel call.
+    enum class NodeChannelStatus : uint8_t
+    {
+        kOk = 0,
+        kErrorNoRoute,         ///< No peer path reaches the node, or the node is this node
+        kErrorInvalidDataType, ///< The data type is not a channel type
+        kErrorNotFound,        ///< No open channel has that id
+    };
+
+    struct NodeChannelResult
+    {
+        NodeChannelStatus status{ NodeChannelStatus::kOk };
+        /// Local id of the new channel. Zero when `status` is not kOk.
+        std::uint64_t channel_id{ 0 };
     };
 
     /**
@@ -225,6 +249,46 @@ namespace moq::fabric {
             (void)scope_id;
             (void)track_hash;
             (void)stream_id;
+            (void)reset;
+        }
+
+        /**
+         * @brief Bytes on a node channel that another node opened toward this node
+         *
+         * @param source_node_id  Node that created the channel
+         * @param channel_id      Assigned by this node. Unique across channels and streams on this node.
+         * @param type            Data type the sender gave to CreateNodeChannel
+         * @param is_new_channel  True on the first callback for the channel. `data` can be empty then.
+         * @param data            Channel bytes, without the fabric header
+         */
+        virtual void OnPeerChannelData(std::uint64_t source_node_id,
+                                       std::uint64_t channel_id,
+                                       DataType type,
+                                       bool is_new_channel,
+                                       std::shared_ptr<const std::vector<uint8_t>> data)
+        {
+            (void)source_node_id;
+            (void)channel_id;
+            (void)type;
+            (void)is_new_channel;
+            (void)data;
+        }
+
+        /**
+         * @brief A node channel closed without this node calling CloseNodeChannel for it
+         *
+         * @details On the receiving node, the inbound channel finished or was reset. On the sending
+         *      node, the channel was stopped by the remote side, lost its peering session, or was
+         *      reset because data was not transmitted within the TTL.
+         *
+         * @param node_id     The other end: the source of an inbound channel, the target of an outbound one
+         * @param channel_id  Id from CreateNodeChannel or OnPeerChannelData
+         * @param reset       False only when the sender finished an inbound channel cleanly
+         */
+        virtual void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool reset)
+        {
+            (void)node_id;
+            (void)channel_id;
             (void)reset;
         }
 

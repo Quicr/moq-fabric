@@ -121,6 +121,25 @@ namespace moq::fabric {
         impl_->engine.EndSubgroup(TrackKey{ scope_id, track_hash }, group_id, subgroup_id, reset);
     }
 
+    NodeChannelResult PeerManager::CreateNodeChannel(std::uint64_t node_id,
+                                                     DataType type,
+                                                     uint8_t priority,
+                                                     uint32_t ttl_ms)
+    {
+        return impl_->engine.CreateNodeChannel(node_id, type, priority, ttl_ms);
+    }
+
+    NodeChannelStatus PeerManager::CloseNodeChannel(std::uint64_t channel_id, bool reset)
+    {
+        return impl_->engine.CloseNodeChannel(channel_id, reset);
+    }
+
+    NodeChannelStatus PeerManager::SendToNodeChannel(std::uint64_t channel_id,
+                                                     std::shared_ptr<const std::vector<uint8_t>> data)
+    {
+        return impl_->engine.SendToNodeChannel(channel_id, std::move(data));
+    }
+
     std::uint64_t PeerManager::HashTrack(const TrackName& name)
     {
         return TrackHash(name).track_fullname_hash;

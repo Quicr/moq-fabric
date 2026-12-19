@@ -100,6 +100,42 @@ namespace moq::fabric::examples {
             return { text.substr(0, colon), ParsePort(text.substr(colon + 1), "peer port") };
         }
 
+        /// A plain decimal id, or the a.b:c.d text FormatNodeId prints, each part 16 bits.
+        std::uint64_t ParseNodeId(const std::string& text)
+        {
+            const auto bad = std::runtime_error("--remote-id must be a.b:c.d as printed by the other run, or a number");
+            if (text.empty() || text.find_first_not_of("0123456789.:") != std::string::npos) {
+                throw bad;
+            }
+            if (text.find_first_of(".:") == std::string::npos) {
+                try {
+                    return std::stoull(text);
+                } catch (const std::exception&) {
+                    throw bad;
+                }
+            }
+
+            std::uint64_t id = 0;
+            std::size_t start = 0;
+            for (const char separator : { '.', ':', '.', '\0' }) {
+                const auto end = separator == '\0' ? text.size() : text.find(separator, start);
+                if (end == std::string::npos || end == start || end - start > 5) {
+                    throw bad;
+                }
+                const auto digits = text.substr(start, end - start);
+                if (digits.find_first_not_of("0123456789") != std::string::npos) {
+                    throw bad;
+                }
+                const auto part = std::stoul(digits);
+                if (part > 65535) {
+                    throw bad;
+                }
+                id = (id << 16) | part;
+                start = end + 1;
+            }
+            return id;
+        }
+
         NodeType ParseNodeType(const std::string& text)
         {
             if (text == "edge") {
@@ -184,6 +220,31 @@ namespace moq::fabric::examples {
                        "  --namespace TEXT  Track namespace tuple (default demo)\n"
                        "  --track TEXT      Track name (default object)\n"
                        "  --scope N        Scope ID of the track (default 0)\n";
+            case ExampleKind::kPeer:
+                return "moq_fabric_peer --cert FILE --key FILE [--node-id ID] [--listen PORT]\n"
+                       "                 [--peer HOST:PORT]... [--remote ID] [--remote-id N]\n"
+                       "                 [--interval-ms N] [--payload TEXT] [--ttl-ms N]\n"
+                       "\n"
+                       "Run it twice. Give one run the other's node with --remote or --remote-id. It\n"
+                       "opens a node channel to that node and writes a line on it each interval. Every\n"
+                       "run opens a channel back to any node that opens one to it. A channel carries\n"
+                       "data one way, so the two channels together carry data both ways.\n"
+                       "\n"
+                       "  --cert FILE         PEM certificate this node presents\n"
+                       "  --key FILE          Matching unencrypted PEM private key\n"
+                       "  --node-id ID        Label hashed as this node's id (default peer)\n"
+                       "  --listen PORT       UDP port (default 33460)\n"
+                       "  --peer HOST:PORT    Node to dial. Leave it out on the run that only listens.\n"
+                       "  --remote ID         Open a channel to the directly connected peer with this\n"
+                       "                      --node-id label.\n"
+                       "  --remote-id N       Open a channel to this node id, as a.b:c.d from the other\n"
+                       "                      run's startup line. Use it to reach a node through relays.\n"
+                       "                      Without --remote or --remote-id, the run only answers.\n"
+                       "  --interval-ms N     Milliseconds between lines (default 1000)\n"
+                       "  --payload TEXT      Line text. A sequence number is appended\n"
+                       "                      (default \"hello from <node id>\")\n"
+                       "  --ttl-ms N          Reset a channel when a line is not sent within N ms\n"
+                       "                      (default 0, no limit)\n";
         }
         return {};
     }
@@ -207,6 +268,12 @@ namespace moq::fabric::examples {
                 options.common.node_type = NodeType::kStub;
                 options.common.listen_port = 33451;
                 break;
+            case ExampleKind::kPeer:
+                options.common.node_id = "peer";
+                options.common.node_type = NodeType::kEdge;
+                options.common.listen_port = 33460;
+                options.payload.clear();
+                break;
         }
 
         for (int i = 1; i < argc; ++i) {
@@ -229,18 +296,44 @@ namespace moq::fabric::examples {
                 }
                 options.common.node_type = ParseNodeType(NeedValue(i, argc, argv, "--type"));
             } else if (arg == "--namespace") {
-                if (kind == ExampleKind::kRelay) {
-                    throw std::runtime_error("--namespace is not used by moq_fabric_relay");
+                if (kind == ExampleKind::kRelay || kind == ExampleKind::kPeer) {
+                    throw std::runtime_error("--namespace is only for moq_fabric_producer and moq_fabric_subscriber");
                 }
                 options.name_space = NeedValue(i, argc, argv, "--namespace");
             } else if (arg == "--track") {
-                if (kind == ExampleKind::kRelay) {
-                    throw std::runtime_error("--track is not used by moq_fabric_relay");
+                if (kind == ExampleKind::kRelay || kind == ExampleKind::kPeer) {
+                    throw std::runtime_error("--track is only for moq_fabric_producer and moq_fabric_subscriber");
                 }
                 options.track = NeedValue(i, argc, argv, "--track");
+            } else if (arg == "--remote") {
+                if (kind != ExampleKind::kPeer) {
+                    throw std::runtime_error("--remote is only for moq_fabric_peer");
+                }
+                options.remote = NeedValue(i, argc, argv, "--remote");
+            } else if (arg == "--remote-id") {
+                if (kind != ExampleKind::kPeer) {
+                    throw std::runtime_error("--remote-id is only for moq_fabric_peer");
+                }
+                options.remote_id = ParseNodeId(NeedValue(i, argc, argv, "--remote-id"));
+            } else if (arg == "--ttl-ms") {
+                if (kind != ExampleKind::kPeer) {
+                    throw std::runtime_error("--ttl-ms is only for moq_fabric_peer");
+                }
+                const auto text = NeedValue(i, argc, argv, "--ttl-ms");
+                std::size_t used = 0;
+                unsigned long value = 0;
+                try {
+                    value = std::stoul(text, &used, 10);
+                } catch (const std::exception&) {
+                    throw std::runtime_error("--ttl-ms is not a number");
+                }
+                if (used != text.size() || value > 600000) {
+                    throw std::runtime_error("--ttl-ms must be from 0 to 600000");
+                }
+                options.ttl_ms = static_cast<std::uint32_t>(value);
             } else if (arg == "--scope") {
-                if (kind == ExampleKind::kRelay) {
-                    throw std::runtime_error("--scope is not used by moq_fabric_relay");
+                if (kind == ExampleKind::kRelay || kind == ExampleKind::kPeer) {
+                    throw std::runtime_error("--scope is only for moq_fabric_producer and moq_fabric_subscriber");
                 }
                 const auto text = NeedValue(i, argc, argv, "--scope");
                 if (text.empty() || text[0] < '0' || text[0] > '9') {
@@ -256,8 +349,8 @@ namespace moq::fabric::examples {
                     throw std::runtime_error("--scope is not a number");
                 }
             } else if (arg == "--interval-ms") {
-                if (kind != ExampleKind::kProducer) {
-                    throw std::runtime_error("--interval-ms is only for moq_fabric_producer");
+                if (kind != ExampleKind::kProducer && kind != ExampleKind::kPeer) {
+                    throw std::runtime_error("--interval-ms is only for moq_fabric_producer and moq_fabric_peer");
                 }
                 const auto text = NeedValue(i, argc, argv, "--interval-ms");
                 std::size_t used = 0;
@@ -272,8 +365,8 @@ namespace moq::fabric::examples {
                 }
                 options.interval_ms = static_cast<int>(value);
             } else if (arg == "--payload") {
-                if (kind != ExampleKind::kProducer) {
-                    throw std::runtime_error("--payload is only for moq_fabric_producer");
+                if (kind != ExampleKind::kProducer && kind != ExampleKind::kPeer) {
+                    throw std::runtime_error("--payload is only for moq_fabric_producer and moq_fabric_peer");
                 }
                 options.payload = NeedValue(i, argc, argv, "--payload");
             } else {
@@ -290,8 +383,14 @@ namespace moq::fabric::examples {
         if (options.common.node_id.empty()) {
             throw std::runtime_error("--node-id must not be empty");
         }
-        if (kind != ExampleKind::kRelay && options.common.peers.empty()) {
+        if ((kind == ExampleKind::kProducer || kind == ExampleKind::kSubscriber) && options.common.peers.empty()) {
             throw std::runtime_error("pass --peer host:port for the relay to dial");
+        }
+        if (kind == ExampleKind::kPeer && options.payload.empty()) {
+            options.payload = "hello from " + options.common.node_id;
+        }
+        if (kind == ExampleKind::kPeer && options.payload.find('\n') != std::string::npos) {
+            throw std::runtime_error("--payload must be one line");
         }
         if (kind != ExampleKind::kRelay && (options.name_space.empty() || options.track.empty())) {
             throw std::runtime_error("--namespace and --track must not be empty");

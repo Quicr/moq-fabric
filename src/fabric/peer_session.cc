@@ -209,6 +209,7 @@ namespace moq::fabric {
     {
         sub_sns_.clear();
         peer_sns_.clear();
+        node_channel_sns_.clear();
         pending_data_.clear();
         rx_stream_headers_.clear();
         rx_pending_.clear();
@@ -378,6 +379,41 @@ namespace moq::fabric {
         SendSns(sns, false);
 
         return { it->second.id, is_new };
+    }
+
+    SubscribeNodeSetId PeerSession::AddNodeChannelSns(NodeIdValueType node_id, uint8_t priority)
+    {
+        auto [it, _] = node_channel_sns_.try_emplace(node_id);
+        auto& sns = it->second;
+
+        if (sns.id == 0) {
+            sns.id = NextSnsId();
+            sns.priority = priority;
+            sns.nodes.emplace(node_id);
+        }
+
+        SendSns(sns, false);
+        return sns.id;
+    }
+
+    void PeerSession::RemoveNodeChannelSns(NodeIdValueType node_id)
+    {
+        const auto it = node_channel_sns_.find(node_id);
+        if (it == node_channel_sns_.end()) {
+            return;
+        }
+
+        SendSns(it->second, true);
+        node_channel_sns_.erase(it);
+    }
+
+    std::optional<uint64_t> PeerSession::StreamSentOffset(const std::shared_ptr<QuicStream>& stream) const
+    {
+        const auto connection = UsableConnection();
+        if (!connection || stream == nullptr) {
+            return std::nullopt;
+        }
+        return connection->StreamSentOffset(stream->id);
     }
 
     std::pair<bool, bool> PeerSession::RemoveSubscribeSourceNode(TrackKey track, NodeIdValueType sub_node_id)
@@ -821,8 +857,9 @@ namespace moq::fabric {
                 Reject();
                 return false;
             }
-            // The forwarding path rewrites the sns_id in place, which only a new stream header carries.
-            if (parsed.type != DataType::kNewStream) {
+            // The forwarding path rewrites the sns_id in place, which only a new stream header and a
+            // node channel header carry.
+            if (parsed.type != DataType::kNewStream && !IsChannelType(parsed.type)) {
                 SPDLOG_LOGGER_WARN(LOGGER,
                                    "Dropping peer: stream {} starts with header type {}",
                                    stream_id,
@@ -1021,13 +1058,17 @@ namespace moq::fabric {
                                 stream_id,
                                 static_cast<int>(flag),
                                 data_header.track_full_name_hash);
-            manager_.CloseStream(conn_id, data_header.sns_id, stream_id, flag);
+            manager_.CloseStream(conn_id, data_header.sns_id, stream_id, flag, IsChannelType(data_header.type));
 
             const auto sns_id = data_header.sns_id;
             rx_stream_headers_.erase(header_it);
             if (!ReceivingOn(sns_id)) {
                 manager_.SnsUnused(conn_id, sns_id);
             }
+
+        } else if (flag == StreamClose::kStopSending && !had_pending) {
+            // A stream this node opened. The peer no longer wants its bytes.
+            manager_.EgressStopped(conn_id, stream_id);
 
         } else if (!had_pending) {
             SPDLOG_LOGGER_DEBUG(LOGGER,

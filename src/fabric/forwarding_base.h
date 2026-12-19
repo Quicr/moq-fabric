@@ -70,6 +70,19 @@ namespace moq::fabric {
             TrackKey track;
             /// Stream id given to the delegate. Unique across all sessions for the life of this node.
             std::uint64_t local_stream_id{ 0 };
+            /// A node channel rather than a track stream. `track` is unset for a channel.
+            bool channel{ false };
+            NodeIdValueType source_node_id{ 0 };
+        };
+
+        /// A node channel stream this relay forwards from one session to another.
+        struct ChannelHop
+        {
+            PeerSessionId ingress_id{ 0 };
+            SubscribeNodeSetId sns_id{ 0 };
+            std::uint64_t ingress_stream_id{ 0 };
+            PeerSessionId egress_id{ 0 };
+            std::uint64_t egress_stream_id{ 0 };
         };
 
         /// Nodes that were reached only through the purged session, with the advertisement to withdraw.
@@ -79,6 +92,8 @@ namespace moq::fabric {
             std::vector<NodeInfo> nodes;
             /// Local streams from this session. It is gone, so they will not receive a QUIC close.
             std::vector<DeliveredStream> streams;
+            /// Channel hops that entered or left through this session. The other side has to be closed.
+            std::vector<ChannelHop> channel_hops;
         };
 
         /// A stream id for the delegate that no other ingress stream has used.
@@ -90,6 +105,28 @@ namespace moq::fabric {
                              std::uint64_t stream_id,
                              TrackKey track,
                              std::uint64_t local_stream_id);
+        bool NoteLocalStream(PeerSessionId session_id, std::uint64_t stream_id, const DeliveredStream& stream);
+
+        /// Mark a new inbound channel whose first delegate callback is about to run.
+        void BeginChannelDelivery(std::uint64_t local_stream_id);
+
+        /// Close a channel whose first delegate callback is still running. NoteLocalChannel reports it.
+        /// Returns false when no first callback is running for that id.
+        bool CloseDeliveringChannel(std::uint64_t local_stream_id);
+
+        enum class ChannelNote
+        {
+            kRecorded,
+            kSessionGone, ///< The session's forwarding state is gone. The caller closes the channel now.
+            kClosed,      ///< The delegate closed it during its first callback. The caller stops the sender.
+        };
+
+        /// End the first delivery of an inbound channel and record it unless it was closed or its session is gone.
+        ChannelNote NoteLocalChannel(PeerSessionId session_id, std::uint64_t stream_id, const DeliveredStream& stream);
+
+        /// Forget an inbound channel by the id given to the delegate.
+        /// Returns the ingress session and QUIC stream id when the channel was recorded.
+        std::optional<std::pair<PeerSessionId, std::uint64_t>> ForgetLocalChannel(std::uint64_t local_stream_id);
 
         /// Local stream id for an ingress stream, or nullopt when it is not recorded.
         std::optional<std::uint64_t> LocalStreamId(PeerSessionId session_id, std::uint64_t stream_id) const;
@@ -461,6 +498,12 @@ namespace moq::fabric {
 
         /// Ingress streams delivered locally, by session id then QUIC stream id.
         std::map<PeerSessionId, std::map<std::uint64_t, DeliveredStream>> local_streams_;
+        /// Inbound channels in their first delegate callback, and whether the delegate closed them.
+        std::map<std::uint64_t, bool> delivering_channels_;
+
+        /// Forwarded node channel streams, by egress session and egress QUIC stream id. A stop sending
+        /// on the egress stream is passed back to the ingress stream through this table.
+        std::map<std::pair<PeerSessionId, std::uint64_t>, ChannelHop> channel_hops_;
         std::uint64_t next_local_stream_id_{ 1 };
         // Recursive so a callback on the network thread can re-enter while a forwarding update holds it.
         // Two relays on one node run on different QUIC threads and both update these tables.

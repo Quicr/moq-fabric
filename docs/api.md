@@ -19,6 +19,7 @@ Everything below is in namespace `moq::fabric`. The wire format is described in 
 - [Announcements](#announcements)
 - [Subscribes](#subscribes)
 - [Objects](#objects)
+- [Node channels](#node-channels)
 - [Delegate](#delegate)
 - [Two relays, one object](#two-relays-one-object)
 - [Examples](#examples)
@@ -180,9 +181,11 @@ struct PeerAdminResult {
 | Call | What it does |
 | --- | --- |
 | `AddPeer` | Dials `host:port`. An address that is already dialed leaves `ok` false and sets `message` to `duplicate peer <host>:<port>`. An accepted session from that host stays up, the address is remembered, and this node dials it if that inbound session closes. A `metric` argument is stored on the accepted session. Success sets `action` to `added`. The message is `Added peer <host>:<port>`, or `Added peer <host>:<port> but it is already accepted as inbound`. |
-| `RemovePeer` | Disconnects the dialed session at that host and port, and any accepted session from that host. Forwarding state for those sessions is dropped. A missing address leaves `ok` false and sets `message` to `peer <host>:<port> does not exist`. Success sets `action` to `removed` and `message` to `Removed peer <host>:<port>`. |
-| `SetPeerMetric` | Stores `metric` on the matching dialed session and on any accepted session from that host. The session value is written into this node's advertisements on that session when it is greater than `node_metric`. When the advertised cost changes, best paths are recomputed and the new cost is advertised again. An address with no session and no remembered inbound dial uses the same does-not-exist message. A remembered address keeps the new metric for the later dial. Success sets `action` to `metric` and `message` to `Set peer <host>:<port> metric to <metric>`. |
-| `RestartPeer` | Drops the connection and its forwarding state. A dialed peer is connected again. An accepted peer is disconnected, and a remembered address is dialed after that inbound session closes. Success sets `action` to `restarted`. `message` is one sentence per matching session, joined by `. `. A session that is already down contributes `Peer <host>:<port> is not connected`. A dialed restart contributes `Restarted peer <host>:<port>`. An accepted restart contributes `Disconnected peer <host>:<port> because it was accepted as inbound`. |
+| `RemovePeer` | Disconnects the matching sessions (see below). Forwarding state for those sessions is dropped. A missing address leaves `ok` false and sets `message` to `peer <host>:<port> does not exist`. Success sets `action` to `removed` and `message` to `Removed peer <host>:<port>`. A remembered inbound dial to that host and port is forgotten. |
+| `SetPeerMetric` | Stores `metric` on the matching sessions. The session value is written into this node's advertisements on that session when it is greater than `node_metric`. When the advertised cost changes, best paths are recomputed and the new cost is advertised again. An address with no session and no remembered inbound dial uses the same does-not-exist message. A remembered address keeps the new metric for the later dial. Success sets `action` to `metric` and `message` to `Set peer <host>:<port> metric to <metric>`. |
+| `RestartPeer` | Drops the matching connections and their forwarding state. A dialed peer is connected again. An accepted peer is disconnected, and a remembered address is dialed after that inbound session closes. Success sets `action` to `restarted`. `message` is one sentence per matching session, joined by `. `. A session that is already down contributes `Peer <host>:<port> is not connected`. A dialed restart contributes `Restarted peer <host>:<port>`. An accepted restart contributes `Disconnected peer <host>:<port> because it was accepted as inbound`. |
+
+`RemovePeer`, `SetPeerMetric`, and `RestartPeer` act on the sessions whose address in `Peers()` is that host and port. That is the dialed session at a listen port, or an accepted session at the peer's source port. When no session has that exact address, they act on every session accepted from that host, since an accepted session does not carry the peer's listen port. A dialed session at that host and another port is left alone.
 
 A host that does not resolve is logged, left disconnected, and dialed again on the reconnect interval. These four calls do not throw for a duplicate, a missing address, or a resolve failure.
 
@@ -401,6 +404,7 @@ enum class DataType : uint8_t {
     kControlSignaling,
     kFetchNewStream,
     kFetchExistingStream,
+    kAppData,   // Node channel data. The data type is further signaled in the app data stream.
 };
 
 void SendData(ScopeId scope_id,
@@ -429,7 +433,7 @@ void EndSubgroup(ScopeId scope_id,
 | `kNewStream` | Reliable unidirectional stream. | Opens the stream for `(group_id, subgroup_id)` when that pair has none. |
 | `kExistingStream` | Bytes on the stream already opened for that pair. | Dropped until a `kNewStream` has created the stream. |
 
-`kControlSignaling`, `kFetchNewStream`, and `kFetchExistingStream` are present on the enumeration and are not selected by `SendData`.
+`kControlSignaling`, `kFetchNewStream`, `kFetchExistingStream`, and `kAppData` are channel types. `SendData` ignores them. They are used with [node channels](#node-channels).
 
 `priority` is the QUIC priority of a stream created by `kNewStream`. `ttl_ms` is the object time to live in milliseconds, carried on the fabric header.
 
@@ -473,6 +477,91 @@ peers.EndSubgroup(scope, track_hash, kGroup, kSubgroup, /*reset=*/true);
 ```
 
 The subscriber receives payload bytes in `Delegate::OnPeerData`, with the scope and full-name hash of the track. For a datagram, `is_new_stream` is false and `stream_id` is empty. For a stream object, `stream_id` is set and `is_new_stream` is true on the first object of that stream. The node assigns `stream_id` when the first object arrives. It is unique across all peering sessions and is not the peer's QUIC stream id, so the application does not need to know which peer the stream came from. `OnPeerStreamClosed` follows with the same `stream_id` when the stream ends. `reset` is true when the peer reset it, and when the ingress session is purged before the stream closes.
+
+## Node channels
+
+A node channel is a node-to-node unidirectional channel. It carries bytes from this node to one other node, the one named by `node_id`. That can be any node reachable in the moq-fabric, directly peered or several relays away. Use a channel to set up control or data forwarding to a specific node. A track reaches every subscriber. A channel reaches one node.
+
+```cpp
+enum class NodeChannelStatus : uint8_t {
+    kOk = 0,
+    kErrorNoRoute,
+    kErrorInvalidDataType,
+    kErrorNotFound,
+};
+
+struct NodeChannelResult {
+    NodeChannelStatus status{ NodeChannelStatus::kOk };
+    std::uint64_t channel_id{ 0 };
+};
+
+NodeChannelResult CreateNodeChannel(std::uint64_t node_id, DataType type, uint8_t priority, uint32_t ttl_ms);
+NodeChannelStatus CloseNodeChannel(std::uint64_t channel_id, bool reset = false);
+NodeChannelStatus SendToNodeChannel(std::uint64_t channel_id, std::shared_ptr<const std::vector<uint8_t>> data);
+```
+
+Each channel is one dedicated QUIC stream. The fabric sends it like a `SendData` object with a new stream. Its subscriber node set has one entry, the target `node_id`, and the relays on the path forward it with their normal object forwarding. A channel has no scope ID, track hash, group ID, or subgroup ID, and no subscribe is needed on either end. Channels use streams only. There is no datagram form.
+
+| Parameter | Meaning |
+| --- | --- |
+| `node_id` | Numeric id of the target node. This is `LocalNodeId()` on that node, and `PeerSnapshot::node_id` for a direct peer. |
+| `type` | Data type of the channel: `kAppData`, `kControlSignaling`, `kFetchNewStream`, or `kFetchExistingStream`. The receiver gets it with the bytes. With `kAppData`, the application signals its own data type inside the stream. |
+| `priority` | QUIC stream priority of the channel. Every relay on the path opens its stream at this priority. |
+| `ttl_ms` | Time allowed to transmit each `SendToNodeChannel` call. If bytes are still not transmitted when the TTL runs out, the channel is closed with a reset. `0` disables the limit. |
+
+`CreateNodeChannel` returns a `channel_id`. This id is local to the node. It is the only handle for the channel, and it is unique among the channel and stream ids on that node. An application can open many channels, to the same node or to different nodes. Each channel is a separate stream. The stream is opened at once, before the first `SendToNodeChannel`.
+
+`SendToNodeChannel` queues bytes on the channel. The fabric adds no framing between calls, so the application frames its own messages. Bytes from successive calls arrive in order. `CloseNodeChannel` on the sender finishes the stream after queued bytes when `reset` is false. When `reset` is true, it resets the stream.
+
+| Status | When |
+| --- | --- |
+| `kOk` | The call applied. |
+| `kErrorNoRoute` | `CreateNodeChannel` found no peering session that reaches `node_id`, or `node_id` is this node. Node reachability is learned shortly after the sessions come up, so an early call can retry. |
+| `kErrorInvalidDataType` | `type` is `kDatagram`, `kNewStream`, or `kExistingStream`. |
+| `kErrorNotFound` | No open channel has that id. The channel was closed by this node, or it was already closed by the remote side, by its TTL, or by a lost session. |
+
+The target node receives the bytes in `Delegate::OnPeerChannelData`. That node assigns its own `channel_id` for the inbound channel. `is_new_channel` is true on the first callback, which can have empty `data` when the sender has not written yet. `source_node_id` is the node that created the channel, so the receiver can open a channel back to it.
+
+The receiver can call `CloseNodeChannel` with its inbound `channel_id` to ask the sender to stop. That works from any `OnPeerChannelData` call, including the first one, so the receiver can reject a channel by its first bytes. Bytes that arrive after the close are not delivered. A stop sending travels back through each relay to the sender, which resets the channel and receives `OnPeerChannelClosed` with `reset` true. `reset` is not used on the receiving side.
+
+`Delegate::OnPeerChannelClosed` reports a channel that ended without this node calling `CloseNodeChannel` for it:
+
+- On the receiver: the sender finished the channel (`reset` false), reset it, or the path was lost (`reset` true).
+- On the sender: the receiver or a relay stopped the channel, the peering session carrying it went down, or data was not transmitted within `ttl_ms` (`reset` true in each case).
+
+After a channel closes, its id returns `kErrorNotFound`.
+
+```cpp
+const auto target = remote_node_id;   // for example, PeerSnapshot::node_id or a source_node_id learned earlier
+
+const auto opened = peers.CreateNodeChannel(target, moq::fabric::DataType::kAppData, /*priority=*/4, /*ttl_ms=*/500);
+if (opened.status == moq::fabric::NodeChannelStatus::kOk) {
+    auto hello = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{ 'h', 'i' });
+    peers.SendToNodeChannel(opened.channel_id, hello);
+    peers.CloseNodeChannel(opened.channel_id);   // finish after queued bytes
+}
+```
+
+```cpp
+void OnPeerChannelData(std::uint64_t source_node_id,
+                       std::uint64_t channel_id,
+                       moq::fabric::DataType type,
+                       bool is_new_channel,
+                       std::shared_ptr<const std::vector<uint8_t>> data) override
+{
+    handle_channel_bytes(source_node_id, channel_id, type, is_new_channel, *data);
+}
+
+void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool reset) override
+{
+    forget_channel(node_id, channel_id, reset);
+}
+```
+
+The sender enforces the TTL. It compares the bytes the QUIC stream has transmitted at least once against the end of each `SendToNodeChannel` call. Relays carry `ttl_ms` in the channel header but do not apply it. TTL checks stop once the sender calls `CloseNodeChannel`.
+
+When the best path to the target changes, an open channel stays on its current path until it closes. A new channel uses the new path.
+
 ## Delegate
 
 ```cpp
@@ -503,6 +592,14 @@ class Delegate {
                                     std::uint64_t stream_id,
                                     bool reset);
 
+    virtual void OnPeerChannelData(std::uint64_t source_node_id,
+                                   std::uint64_t channel_id,
+                                   DataType type,
+                                   bool is_new_channel,
+                                   std::shared_ptr<const std::vector<uint8_t>> data);
+
+    virtual void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool reset);
+
     virtual void OnPeerUp(std::uint64_t session_id);
     virtual void OnPeerDown(std::uint64_t session_id);
 };
@@ -520,6 +617,8 @@ Callbacks report every scope. An application that serves one scope checks `scope
 | `OnPeerTrack` | A peer announced or withdrew one track. `encoding` is the publisher's MoQT draft. |
 | `OnPeerData` | Object bytes for a name this node subscribed to. `stream_id` is a local id that identifies the ingress stream on its own. |
 | `OnPeerStreamClosed` | The stream with that `stream_id` ended: the peer closed or reset it, or the ingress session was purged. |
+| `OnPeerChannelData` | Bytes on a node channel that `source_node_id` opened toward this node. `channel_id` is a local id. `is_new_channel` is true on the first callback. See [Node channels](#node-channels). |
+| `OnPeerChannelClosed` | A node channel ended without this node closing it. `node_id` is the other end. On the receiver, `reset` is false when the sender finished the channel. On the sender, the remote side stopped the channel, the session was lost, or the TTL ran out, and `reset` is true. |
 | `OnPeerUp` | An outbound or accepted session finished its handshake. `session_id` identifies that QUIC connection. |
 | `OnPeerDown` | That session disconnected. Subscriptions learned only through it are withdrawn. |
 
@@ -694,6 +793,7 @@ The integration cases live in `moq_fabric_test`:
 - three relays in a chain, the middle one a via, exchange publishes and subscribes in both directions
 - a stub dials an edge, a second edge dials that parent, and the stub and the far edge exchange publishes and subscribes
 - two scopes publish the same name through a via, and each subscriber receives only its own scope's objects
+- node channels cross a via and finish, run side by side to one node, are stopped by the receiver, and are reset by their TTL
 
 ```sh
 cmake --build build --target moq_fabric_test
@@ -724,6 +824,8 @@ try {
 ```
 
 `Subscribe`, `Announce`, `SendData`, `EndSubgroup`, and the peer admin calls do not throw for "no peer" or "no subscriber". Announce, subscribe, and send update local state or do nothing until a session and a subscribe exist. Admin calls report that outcome in `PeerAdminResult`.
+
+The node channel calls do not throw. They return a `NodeChannelStatus`.
 
 `UpdateSubscribe` and `Unsubscribe` do nothing when this node has no matching local subscribe. `SendData` with `kExistingStream` does nothing for a `(group_id, subgroup_id)` pair that has no open stream. `EndSubgroup` does nothing when that pair has no stream.
 
