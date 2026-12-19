@@ -93,6 +93,8 @@ namespace moq::fabric {
         /// Stream bytes transmitted at least once. Waits up to 100 ms for the packet thread.
         /// Empty when picoquic no longer holds the stream or that wait times out.
         std::optional<uint64_t> StreamSentOffset(uint64_t stream_id);
+        /// False when built against a picoquic without picoquic_internal.h. StreamSentOffset is then always empty.
+        static bool StreamSentOffsetSupported();
         void Close();
         // Join this connection's packet loop. Client dials own the loop; the server loop is shared.
         void StopEndpoint();

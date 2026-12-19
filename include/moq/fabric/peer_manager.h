@@ -64,6 +64,17 @@ namespace moq::fabric {
         std::uint64_t LocalNodeId() const;
 
         /**
+         * @brief Nodes that publish a track, to open a node channel toward
+         *
+         * @details The nodes that announced the track itself. When none did, the nodes that announced
+         *      the longest namespace covering it. This node is never included. Empty when no other
+         *      node announced either.
+         *
+         * @param name  Scope, namespace, and track name. An empty `name.name` looks up namespaces only.
+         */
+        std::vector<std::uint64_t> OriginNodes(const TrackName& name);
+
+        /**
          * @brief Dial host:port, or remember it when that peer is already accepted
          *
          * @details An address that is already dialed is a duplicate. An accepted session from that

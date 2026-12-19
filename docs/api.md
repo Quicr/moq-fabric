@@ -336,6 +336,12 @@ When this node announces, every remote subscribe whose namespace is a prefix of 
 
 Peers learn the announcement through `Delegate::OnPeerTrack` or `Delegate::OnPeerNamespace`.
 
+```cpp
+std::vector<std::uint64_t> OriginNodes(const TrackName& name);
+```
+
+`OriginNodes` returns the numeric ids of the other nodes that announced `name` as a track. When none did, it returns the nodes that announced the longest namespace covering it, down to the empty namespace. A track announced with an empty name covers only itself. This node is never included, and the result is empty when no other node announced either. Pass an id to [`CreateNodeChannel`](#node-channels) to reach a publisher directly, for a request that a subscribe does not carry.
+
 ## Subscribes
 
 ```cpp
@@ -488,6 +494,7 @@ enum class NodeChannelStatus : uint8_t {
     kErrorNoRoute,
     kErrorInvalidDataType,
     kErrorNotFound,
+    kErrorTtlUnsupported,
 };
 
 struct NodeChannelResult {
@@ -519,6 +526,7 @@ Each channel is one dedicated QUIC stream. The fabric sends it like a `SendData`
 | `kErrorNoRoute` | `CreateNodeChannel` found no peering session that reaches `node_id`, or `node_id` is this node. Node reachability is learned shortly after the sessions come up, so an early call can retry. |
 | `kErrorInvalidDataType` | `type` is `kDatagram`, `kNewStream`, or `kExistingStream`. |
 | `kErrorNotFound` | No open channel has that id. The channel was closed by this node, or it was already closed by the remote side, by its TTL, or by a lost session. |
+| `kErrorTtlUnsupported` | `CreateNodeChannel` got a nonzero `ttl_ms`, but moq-fabric was built against a picoquic without `picoquic_internal.h`, so it cannot tell how much of the stream was sent. Pass `0`. |
 
 The target node receives the bytes in `Delegate::OnPeerChannelData`. That node assigns its own `channel_id` for the inbound channel. `is_new_channel` is true on the first callback, which can have empty `data` when the sender has not written yet. `source_node_id` is the node that created the channel, so the receiver can open a channel back to it.
 
@@ -558,7 +566,9 @@ void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool r
 }
 ```
 
-The sender enforces the TTL. It compares the bytes the QUIC stream has transmitted at least once against the end of each `SendToNodeChannel` call. Relays carry `ttl_ms` in the channel header but do not apply it. TTL checks stop once the sender calls `CloseNodeChannel`.
+The sender enforces the TTL. It compares the bytes the QUIC stream has transmitted at least once against the end of each `SendToNodeChannel` call. Relays carry `ttl_ms` in the channel header but do not apply it. TTL checks stop once the sender calls `CloseNodeChannel`. The transmitted offset is read from `picoquic_internal.h`. When moq-fabric is built against an installed picoquic that does not ship that header, `CreateNodeChannel` with a nonzero `ttl_ms` returns `kErrorTtlUnsupported`.
+
+The TTL covers the first hop only. It reads the sender's own connection, so it does not see bytes that a relay further on holds or drops.
 
 When the best path to the target changes, an open channel stays on its current path until it closes. A new channel uses the new path.
 

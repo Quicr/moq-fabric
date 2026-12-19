@@ -913,6 +913,23 @@ namespace moq::fabric {
         return announces_ids;
     }
 
+    std::set<NodeIdValueType> ForwardingBase::GetNamespaceAnnounceIds(ScopeId scope_id, const NameSpace& name_space)
+    {
+        constexpr uint8_t kNamespaceKind = 0x1;
+        std::set<NodeIdValueType> ids;
+        std::lock_guard _(mutex_);
+
+        const auto th = TrackHash(name_space, {});
+        if (const auto it = announces_.find(TrackKey{ scope_id, th.track_fullname_hash }); it != announces_.end()) {
+            for (const auto& [nid, info] : it->second) {
+                if ((info.details.kinds & kNamespaceKind) != 0) {
+                    ids.emplace(nid);
+                }
+            }
+        }
+        return ids;
+    }
+
     std::weak_ptr<PeerSession> ForwardingBase::GetBestPeerSession(NodeIdValueType node_id)
     {
         std::lock_guard _(mutex_);

@@ -2303,6 +2303,57 @@ TEST_CASE("Namespaces with the same tuples in two scopes are separate")
     CHECK(subscriber.HasNamespace(room_2));
 }
 
+TEST_CASE("OriginNodes names the publisher of a track or of the namespace over it")
+{
+    const TestIdentity identity;
+    Relay publisher("edge-pub", NodeType::kEdge, {}, identity);
+    Relay via("via-mid", NodeType::kVia, { { "127.0.0.1", publisher.port() } }, identity);
+    Relay subscriber("edge-sub", NodeType::kEdge, { { "127.0.0.1", via.port() } }, identity);
+    const std::vector<std::uint64_t> expected{ publisher.node().LocalNodeId() };
+
+    const auto track = MakeTrack("live", "video");
+    publisher.Publish(track, Bytes("x"));
+    auto namespaced = MakeTrack("room", "");
+    publisher.PublishNamespace(namespaced);
+    auto under = namespaced;
+    under.name_space.push_back(Bytes("alice"));
+    under.name = Bytes("audio");
+
+    const auto deadline = std::chrono::steady_clock::now() + kWait;
+    while (std::chrono::steady_clock::now() < deadline &&
+           (subscriber.node().OriginNodes(track) != expected || subscriber.node().OriginNodes(under) != expected)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(subscriber.node().OriginNodes(track) == expected);
+    CHECK(subscriber.node().OriginNodes(under) == expected);
+    CHECK(via.node().OriginNodes(track) == expected);
+
+    CHECK(publisher.node().OriginNodes(track).empty());
+    CHECK(subscriber.node().OriginNodes(MakeTrack("live", "audio")).empty());
+    CHECK(subscriber.node().OriginNodes(MakeTrack("room", "video", 1)).empty());
+}
+
+TEST_CASE("OriginNodes skips an empty-name track and finds the empty namespace")
+{
+    // An empty-name track has the same hash as its namespace but does not cover other tracks.
+    const TestIdentity identity;
+    Relay subscriber("edge-sub", NodeType::kEdge, {}, identity);
+    Relay track_pub("edge-track", NodeType::kEdge, { { "127.0.0.1", subscriber.port() } }, identity);
+    Relay root_pub("edge-root", NodeType::kEdge, { { "127.0.0.1", subscriber.port() } }, identity);
+
+    const auto empty_name = MakeTrack("solo", "");
+    track_pub.Publish(empty_name, Bytes("x"));
+    REQUIRE(subscriber.WaitTrack(empty_name, kWait));
+    CHECK(subscriber.node().OriginNodes(MakeTrack("solo", "video")).empty());
+
+    TrackName root;
+    root_pub.PublishNamespace(root);
+    REQUIRE(subscriber.WaitNamespace(root, kWait));
+    const std::vector<std::uint64_t> expected{ root_pub.node().LocalNodeId() };
+    CHECK(subscriber.node().OriginNodes(MakeTrack("solo", "video")) == expected);
+    CHECK(subscriber.node().OriginNodes(MakeTrack("other", "audio")) == expected);
+}
+
 TEST_CASE("A relay drops a peer that answers CONNECT with an error")
 {
     const TestIdentity identity;

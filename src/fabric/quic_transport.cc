@@ -4,8 +4,12 @@
 #include "quic_transport.h"
 
 #include <picoquic_bbr.h>
-#include <picoquic_internal.h>
 #include <picosocks.h>
+// An installed picoquic does not ship its internal header. Without it the sent offset is unknown.
+#if __has_include(<picoquic_internal.h>)
+#include <picoquic_internal.h>
+#define MOQ_FABRIC_HAVE_PICOQUIC_INTERNAL 1
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -240,8 +244,21 @@ namespace moq::fabric {
         });
     }
 
+    bool QuicConnection::StreamSentOffsetSupported()
+    {
+#ifdef MOQ_FABRIC_HAVE_PICOQUIC_INTERNAL
+        return true;
+#else
+        return false;
+#endif
+    }
+
     std::optional<uint64_t> QuicConnection::StreamSentOffset(uint64_t stream_id)
     {
+#ifndef MOQ_FABRIC_HAVE_PICOQUIC_INTERNAL
+        (void)stream_id;
+        return std::nullopt;
+#else
         auto read = [](QuicConnection& connection, uint64_t id) -> std::optional<uint64_t> {
             if (connection.cnx_ == nullptr || connection.closing_) {
                 return std::nullopt;
@@ -282,6 +299,7 @@ namespace moq::fabric {
             return std::nullopt;
         }
         return result->sent;
+#endif
     }
 
     void QuicConnection::Start()
