@@ -1,0 +1,13 @@
+# ThreadSanitizer suppressions for third-party races. Do not list moq-fabric code here.
+# race_top matches only the innermost frame. Every network thread runs under
+# picoquic_packet_loop_v3, so a plain race: entry would also hide moq-fabric races.
+
+# picoquic's socket loop sets and polls thread flags without synchronization.
+race_top:picoquic_packet_loop_v3
+race_top:picoquic_delete_network_thread
+
+# picoquic's global public PRNG is not thread safe.
+race_top:picoquic_public_random
+
+# picotls refreshes a log point's active bitmap under a lock that its readers skip.
+race_top:ptls_log_point_maybe_active
