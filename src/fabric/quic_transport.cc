@@ -18,6 +18,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <string>
 
 extern "C" void
 picoquic_init_transport_parameters(picoquic_tp_t* tp);
@@ -592,8 +593,13 @@ namespace moq::fabric {
         while (!thread_->thread_is_ready && thread_->return_code == 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (!thread_->thread_is_ready || thread_->return_code != 0) {
-            throw std::runtime_error("picoquic network thread failed to bind");
+        const auto where = port_ == 0 ? std::string("an ephemeral UDP port") : "UDP port " + std::to_string(port_);
+        if (thread_->return_code != 0) {
+            throw std::runtime_error("The picoquic network thread could not start on " + where + " (picoquic error " +
+                                     std::to_string(thread_->return_code) + ")");
+        }
+        if (!thread_->thread_is_ready) {
+            throw std::runtime_error("The picoquic network thread on " + where + " was not ready within 2 s");
         }
     }
 

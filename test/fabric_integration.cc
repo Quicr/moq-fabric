@@ -277,6 +277,72 @@ namespace {
         return port;
     }
 
+    /// Holds a UDP port on every IPv4 address until destroyed.
+    class HeldUdpPort
+    {
+      public:
+        HeldUdpPort()
+        {
+#ifdef _WIN32
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+                throw std::runtime_error("WSAStartup failed");
+            }
+            fd_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (fd_ == INVALID_SOCKET) {
+                throw std::runtime_error("failed to open a UDP socket to hold");
+            }
+#else
+            fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+            if (fd_ < 0) {
+                throw std::runtime_error("failed to open a UDP socket to hold");
+            }
+#endif
+
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = 0;
+            socklen_t length = sizeof(addr);
+            if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                ::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &length) != 0) {
+                Close();
+                throw std::runtime_error("failed to hold a UDP port");
+            }
+            port_ = ntohs(addr.sin_port);
+        }
+
+        ~HeldUdpPort() { Close(); }
+
+        HeldUdpPort(const HeldUdpPort&) = delete;
+        HeldUdpPort& operator=(const HeldUdpPort&) = delete;
+
+        std::uint16_t port() const { return port_; }
+
+      private:
+        void Close()
+        {
+#ifdef _WIN32
+            if (fd_ != INVALID_SOCKET) {
+                ::closesocket(fd_);
+                fd_ = INVALID_SOCKET;
+            }
+#else
+            if (fd_ >= 0) {
+                ::close(fd_);
+                fd_ = -1;
+            }
+#endif
+        }
+
+#ifdef _WIN32
+        SOCKET fd_{ INVALID_SOCKET };
+#else
+        int fd_{ -1 };
+#endif
+        std::uint16_t port_{ 0 };
+    };
+
     TrackName MakeTrack(std::string_view name_space, std::string_view track, std::uint64_t scope_id = 0)
     {
         TrackName name;
@@ -3031,4 +3097,34 @@ TEST_CASE("A relay drops a peer that announces an oversized control message")
     attacker.SendControl(header);
 
     CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the relay kept a peer that announced 2 GiB of control data");
+}
+
+TEST_CASE("PeerManager throws when its listen port is in use")
+{
+    const TestIdentity identity;
+    const HeldUdpPort held;
+    Config config;
+    config.node_id = "edge-port-taken";
+    config.node_type = NodeType::kEdge;
+    config.listen_port = held.port();
+    config.tls_cert_filename = identity.cert();
+    config.tls_key_filename = identity.key();
+    config.logger = spdlog::default_logger();
+
+    const auto expected = "UDP port " + std::to_string(held.port());
+    CHECK_THROWS_WITH_AS(PeerManager{ config }, doctest::Contains(expected.c_str()), std::runtime_error);
+}
+
+TEST_CASE("PeerManager throws when its certificate is missing")
+{
+    const auto missing = std::filesystem::temp_directory_path() / "moq-fabric-no-such-directory";
+    Config config;
+    config.node_id = "edge-no-certificate";
+    config.node_type = NodeType::kEdge;
+    config.listen_port = EphemeralPort();
+    config.tls_cert_filename = (missing / "cert.pem").string();
+    config.tls_key_filename = (missing / "key.pem").string();
+    config.logger = spdlog::default_logger();
+
+    CHECK_THROWS_WITH_AS(PeerManager{ config }, doctest::Contains("certificate"), std::runtime_error);
 }
