@@ -172,7 +172,7 @@ namespace moq::fabric {
                      AcceptFn on_accept,
                      const std::string& alpn);
 
-        void StartThread();
+        void StartThread(int local_af = AF_UNSPEC);
         void Drain();
         bool Posted();
         void Post(std::function<void()> fn);

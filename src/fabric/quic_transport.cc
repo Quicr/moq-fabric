@@ -576,11 +576,11 @@ namespace moq::fabric {
         return endpoint;
     }
 
-    void QuicEndpoint::StartThread()
+    void QuicEndpoint::StartThread(int local_af)
     {
         loop_params_ = {};
         loop_params_.local_port = port_;
-        loop_params_.local_af = AF_UNSPEC;
+        loop_params_.local_af = local_af;
 
         int loop_ret = 0;
         thread_ = picoquic_start_network_thread(quic_, &loop_params_, &QuicEndpoint::LoopCallback, this, &loop_ret);
@@ -802,15 +802,17 @@ namespace moq::fabric {
                                                        QuicConnection::Handlers handlers,
                                                        const std::string& alpn)
     {
-        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}, alpn));
-        endpoint->StartThread();
-
         sockaddr_storage address{};
         int is_name = 0;
         if (picoquic_get_server_address(host.c_str(), port, &address, &is_name) != 0 || address.ss_family == 0) {
             throw std::runtime_error("Failed to resolve peer " + host);
         }
         const char* sni = is_name ? host.c_str() : "localhost";
+
+        // One socket of the peer's family. With both, the second socket must bind the port the
+        // kernel gave the first, and that port can already be taken in the other family.
+        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}, alpn));
+        endpoint->StartThread(address.ss_family);
 
         std::shared_ptr<QuicConnection> connection;
 
