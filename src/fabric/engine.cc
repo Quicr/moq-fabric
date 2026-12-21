@@ -481,7 +481,8 @@ namespace moq::fabric {
                                                       : info_base_->RemoveAnnounce(announce_info, peer_session_id));
         if (!updated && !withdraw) {
             // A publisher has one encoding. The first announce keeps it. The session is
-            // recorded either way, so a later withdraw from this path is not the last copy.
+            // recorded either way, so a later withdraw from this path is not the last copy,
+            // unless a hold after the origin's withdraw turned the announce away.
             std::lock_guard lock(info_base_->mutex_);
             const auto stored = info_base_->announces_.find(announce_info.track.Key());
             if (stored != info_base_->announces_.end()) {
@@ -516,8 +517,9 @@ namespace moq::fabric {
 
         // A session drop withdraws announces whose source node is already gone. The client
         // manager keeps that publish: the same node advertises it again when the peer returns.
-        // An explicit withdraw is delivered only once no other session still carries it.
-        // One path losing the origin must not unpublish a track another session still advertises.
+        // An explicit withdraw is delivered once no session carries the announce. The origin's
+        // withdraw ends every copy. One path losing the origin must not unpublish a track another
+        // session still advertises.
         bool source_reachable = announce_info.track.source_node_id == node_info_.id;
         if (!source_reachable) {
             std::lock_guard lock(info_base_->mutex_);
@@ -1936,7 +1938,8 @@ namespace moq::fabric {
         ai.track.name_space = track_full_name.name_space;
         ai.track.name = track_full_name.name;
         ai.track.source_node_id = node_info_.id;
-        ai.details.flags = publish_namespace ? 1 : 0;
+        ai.details.flags =
+          static_cast<uint8_t>((publish_namespace ? 1 : 0) | (withdraw ? AnnounceDetails::kOriginWithdraw : 0));
 
         auto th = TrackHash(track_full_name);
         ai.track.fullname_hash = th.track_fullname_hash;
@@ -2702,6 +2705,7 @@ namespace moq::fabric {
 
         while (not stop_) {
             info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
+            info_base_->ExpireAnnounceHolds(std::chrono::steady_clock::now());
             SaveSubscribeSequences();
             ExpireChannelSns(std::chrono::steady_clock::now());
 

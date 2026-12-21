@@ -145,7 +145,11 @@ Two namespaces share a prefix when they are in the same scope and every tuple ha
 
 An announcement advertises one track or one namespace. The originating node sets `source_node_id` to itself. Bit 0 of `flags` is set for a namespace and clear for a track. `encoding` is the publisher's MoQT draft: 16, 18, 22, or 23. A source keeps the first encoding stored for that name. An empty track name has the same hash as its namespace, and both announcements are delivered.
 
-There is no sequence number. A receiver stores the announcement by scope, full-name hash, and source. The same pair is not forwarded again. A withdraw removes that pair. A withdraw for a pair that is not stored is not forwarded.
+There is no sequence number. A receiver stores the announcement by scope, full-name hash, and source, and records each session that advertised it. The same pair is not forwarded again. A withdraw for a pair that is not stored is not forwarded.
+
+A relay that no longer reaches the source withdraws its announcements. That withdraw removes only the copy its session advertised, and the pair stays while another session still has one. The origin sets bit 1 of `flags` on its own withdraw, and relays forward it unchanged. It removes the pair from every session, including copies that peers in a cycle forwarded to each other. If it arrives on a session that has no copy while another session has one, the origin announced again after it, and it is ignored. A withdraw is forwarded only when it removes the pair.
+
+For 10 seconds after the origin's withdraw reaches it, whether or not it stored the pair, a receiver takes that announcement only from a session that has passed the withdraw on to it. A peer that has not seen the withdraw yet may still send a copy of the ended announcement, and taken as new, that copy would go round the cycle again ahead of the withdraw. The hold ends sooner if every session that passed the withdraw on disconnects.
 
 The announcement carries the namespace bytes and the name bytes, so the next relay can rebuild the name and the hashes. The full-name hash on the wire is the hash the origin computed.
 
@@ -387,7 +391,7 @@ NAME {
 
 ### Announce information
 
-Types 8 and 9 use the same body. A withdraw uses type 9. Bit 0 of `flags` is 1 for a namespace and 0 for a track. `encoding` is the draft number 16, 18, 22, or 23.
+Types 8 and 9 use the same body. A withdraw uses type 9. Bit 0 of `flags` is 1 for a namespace and 0 for a track. Bit 1 is 1 on a withdraw the origin sent and 0 otherwise. `encoding` is the draft number 16, 18, 22, or 23.
 
 ```text
 ANNOUNCE_INFO {

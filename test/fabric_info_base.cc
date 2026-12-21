@@ -197,6 +197,110 @@ TEST_CASE("Announce withdraw is per session")
     CHECK(base.prefix_lookup_announces_.empty());
 }
 
+TEST_CASE("An origin withdraw ends every session's copy")
+{
+    using namespace moq::fabric;
+
+    // An empty track name has the same hash as its namespace, so both kinds share one record.
+    const auto full = FullName{ NameSpace{ "live"s }, {} };
+    const auto hash = TrackHash(full);
+
+    AnnounceInfo track;
+    track.track.fullname_hash = hash.track_fullname_hash;
+    track.track.name_space = full.name_space;
+    track.track.source_node_id = 7;
+    track.details.flags = 0;
+
+    AnnounceInfo name_space = track;
+    name_space.details.flags = 1;
+
+    const auto ended = [](AnnounceInfo info) {
+        info.details.flags |= AnnounceDetails::kOriginWithdraw;
+        return info;
+    };
+
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK_FALSE(base.AddAnnounce(track, 2));
+    CHECK_FALSE(base.RemoveAnnounce(ended(track), 3));
+    CHECK(base.RemoveAnnounce(ended(track), 1));
+    CHECK(base.announces_.empty());
+    CHECK(base.prefix_lookup_announces_.empty());
+
+    // Session 1 brought the next announce before session 2 relayed the withdraw.
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK_FALSE(base.RemoveAnnounce(ended(track), 2));
+    CHECK_FALSE(base.announces_.empty());
+    CHECK(base.RemoveAnnounce(track, 1));
+    CHECK(base.announces_.empty());
+
+    // Ending the namespace leaves the track, and no session still holds the namespace.
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK(base.AddAnnounce(name_space, 1));
+    CHECK_FALSE(base.AddAnnounce(name_space, 2));
+    CHECK_FALSE(base.AddAnnounce(track, 2));
+    CHECK(base.RemoveAnnounce(ended(name_space), 2));
+    CHECK(base.GetNamespaceAnnounceIds(ScopeId{}, full.name_space).empty());
+    CHECK_FALSE(base.announces_.empty());
+    CHECK(base.AddAnnounce(name_space, 2));
+    CHECK(base.RemoveAnnounce(name_space, 2));
+    CHECK_FALSE(base.RemoveAnnounce(track, 1));
+    CHECK(base.RemoveAnnounce(track, 2));
+    CHECK(base.announces_.empty());
+
+    // Every carrier dropped. The withdraw reaches this node on a new session.
+    CHECK(base.AddAnnounce(track, 1));
+    base.DetachAnnounceSession(1);
+    CHECK(base.RemoveAnnounce(ended(track), 4));
+    CHECK(base.announces_.empty());
+}
+
+TEST_CASE("After an origin withdraw, an announce is taken only from a session that passed it on")
+{
+    using namespace moq::fabric;
+
+    const auto make = [](const FullName& full) {
+        AnnounceInfo info;
+        info.track.fullname_hash = TrackHash(full).track_fullname_hash;
+        info.track.name_space = full.name_space;
+        info.track.name = full.name;
+        info.track.source_node_id = 7;
+        return info;
+    };
+    const auto ended = [](AnnounceInfo info) {
+        info.details.flags |= AnnounceDetails::kOriginWithdraw;
+        return info;
+    };
+    const auto track = make(FullName{ NameSpace{ "live"s }, { 't' } });
+    const auto other = make(FullName{ NameSpace{ "live"s }, { 'u' } });
+
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(track, 1));
+    CHECK(base.RemoveAnnounce(ended(track), 1));
+    // Session 2 sent its copy before the withdraw reached it.
+    CHECK_FALSE(base.AddAnnounce(track, 2));
+    CHECK(base.announces_.empty());
+    // Session 2 passes the withdraw on, and the origin announces again.
+    CHECK_FALSE(base.RemoveAnnounce(ended(track), 2));
+    CHECK(base.AddAnnounce(track, 2));
+    CHECK(base.RemoveAnnounce(ended(track), 2));
+
+    // Copies of an announce this node never had can be on their way too.
+    CHECK_FALSE(base.RemoveAnnounce(ended(other), 1));
+    CHECK_FALSE(base.AddAnnounce(other, 3));
+    CHECK(base.announces_.empty());
+
+    base.ExpireAnnounceHolds(std::chrono::steady_clock::now() + ForwardingBase::kAnnounceHold);
+    CHECK(base.AddAnnounce(track, 3));
+    CHECK(base.AddAnnounce(other, 3));
+
+    // The hold also ends once no session that passed the withdraw on is left.
+    CHECK(base.RemoveAnnounce(ended(track), 3));
+    CHECK_FALSE(base.AddAnnounce(track, 4));
+    base.DetachAnnounceSession(3);
+    CHECK(base.AddAnnounce(track, 4));
+}
+
 TEST_CASE("Announces with the same name in two scopes are separate")
 {
     using namespace moq::fabric;

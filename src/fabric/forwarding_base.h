@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -233,18 +234,31 @@ namespace moq::fabric {
          * @details The session overload drops only that peer's advertisement. The kind stays
          *      while another session still carries it. The single-argument form drops the kind
          *      from every session, which is what a local unpublish and a gone source use.
+         *      A withdraw the origin sent (AnnounceDetails::kOriginWithdraw) drops the kind from
+         *      every session too, unless that peer had no copy while another session has one.
+         *      It also starts a hold on the kind: until the hold ends, AddAnnounce takes it only
+         *      from a session that has passed this withdraw on.
          *
          * @returns True if the announcement kind was removed
          */
         bool RemoveAnnounce(const AnnounceInfo& announce_info);
         bool RemoveAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id);
 
+        /// How long a hold lasts. A peer that has not seen the origin's withdraw can still send a
+        /// copy of the ended announce. Taken as new, that copy would be forwarded round a cycle
+        /// again, ahead of the withdraw. This covers the time those copies take to arrive.
+        static constexpr std::chrono::seconds kAnnounceHold{ 10 };
+
+        /// Ends the holds that began kAnnounceHold or more before `now`.
+        void ExpireAnnounceHolds(std::chrono::steady_clock::time_point now);
+
         /**
          * @brief Forget announces carried by a session that disconnected
          *
          * @details Kinds that no remaining session carries stay stored. The next explicit
          *      withdraw, or the source leaving the node table, removes them. A flap then
-         *      does not unpublish a track the application still has.
+         *      does not unpublish a track the application still has. A hold that only this
+         *      session had passed on ends, so a later announce on a new session is taken.
          */
         void DetachAnnounceSession(PeerSessionId session_id);
 
@@ -546,6 +560,16 @@ namespace moq::fabric {
         /// Peer sessions that advertised each announce. A local publish has no entry, so a
         /// peer withdraw cannot erase it. Keyed like announces_.
         std::map<TrackKey, std::map<NodeIdValueType, AnnounceCarriers>> announce_carriers_;
+
+        /// Sessions that have passed on the origin's withdraw of one announce kind.
+        struct AnnounceHold
+        {
+            std::set<PeerSessionId> passed;
+            std::chrono::steady_clock::time_point since;
+        };
+
+        /// Keyed by track, source, and kind.
+        std::map<std::tuple<TrackKey, NodeIdValueType, uint8_t>, AnnounceHold> announce_holds_;
     };
 
     /// Writes scopes, track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.

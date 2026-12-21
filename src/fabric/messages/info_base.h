@@ -54,11 +54,16 @@ namespace moq::fabric {
      * @brief Fields that exist only on an announce
      *
      * @details Bit 0 of flags selects the announcement. Set means a namespace, clear means a track.
+     *      Bit 1 marks a withdraw the origin sent.
      *      `encoding` is the publisher's MoQT draft. Announce bytes are node, one hash, the name,
      *      flags, then encoding.
      */
     struct AnnounceDetails
     {
+        /// Set on a withdraw the origin sent, and kept when a relay forwards it. Clear on a
+        /// withdraw a relay sends because it no longer reaches the origin.
+        static constexpr uint8_t kOriginWithdraw = 0x2;
+
         uint8_t flags{ 0 };
         Encoding encoding{ Encoding::kMoqt18 };
         // Local record of which kinds have been delivered for this hash. Bit 0 is the namespace,

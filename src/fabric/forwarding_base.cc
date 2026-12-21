@@ -676,6 +676,14 @@ namespace moq::fabric {
         const uint8_t kind = AnnounceKind(announce_info);
         const auto hash = announce_info.track.Key();
         const auto source_id = announce_info.track.source_node_id;
+        if (session_id) {
+            // This session has not passed on the origin's withdraw, so this may be a copy of the
+            // announce it ended.
+            if (const auto hold = announce_holds_.find({ hash, source_id, kind });
+                hold != announce_holds_.end() && !hold->second.passed.contains(*session_id)) {
+                return false;
+            }
+        }
         auto& by_source = announces_[hash];
         auto existing = by_source.find(source_id);
         const bool have = existing != by_source.end();
@@ -739,6 +747,16 @@ namespace moq::fabric {
         const uint8_t kind = AnnounceKind(announce_info);
         const auto hash = announce_info.track.Key();
         const auto source_id = announce_info.track.source_node_id;
+        const bool origin_withdraw = (announce_info.details.flags & AnnounceDetails::kOriginWithdraw) != 0;
+        if (session_id && origin_withdraw) {
+            // Copies of the ended announce may still be on their way, whether or not this node has it.
+            auto [hold, started] = announce_holds_.try_emplace({ hash, source_id, kind });
+            if (started) {
+                hold->second.since = std::chrono::steady_clock::now();
+            }
+            hold->second.passed.insert(*session_id);
+        }
+
         auto anno_it = announces_.find(hash);
         if (anno_it == announces_.end()) {
             return false;
@@ -779,15 +797,24 @@ namespace moq::fabric {
                 still = static_cast<uint8_t>(still | bits);
             }
             if ((still & kind) != 0) {
-                return false;
-            }
-            // Nobody left is advertising it. A session that dropped earlier leaves the kind
-            // detached so this withdraw can finish it. A session that never carried it cannot.
-            if (!held && (box->detached & kind) == 0) {
+                // Another session still advertises it. The origin's withdraw ends that copy too,
+                // unless this session had none: the other copy then came from a later announce.
+                if (!origin_withdraw || !held) {
+                    return false;
+                }
+            } else if (!held && (box->detached & kind) == 0) {
+                // Nobody left is advertising it. A session that dropped earlier leaves the kind
+                // detached so this withdraw can finish it. A session that never carried it cannot.
                 return false;
             }
             box->detached = static_cast<uint8_t>(box->detached & static_cast<uint8_t>(~kind));
-        } else if (box != nullptr) {
+            if (origin_withdraw) {
+                // Each other session may still send a copy of the announce this withdraw ends.
+                announce_holds_[{ hash, source_id, kind }] =
+                  AnnounceHold{ .passed = { *session_id }, .since = std::chrono::steady_clock::now() };
+            }
+        }
+        if (box != nullptr && (!session_id || origin_withdraw)) {
             for (auto session = box->sessions.begin(); session != box->sessions.end();) {
                 session->second = static_cast<uint8_t>(session->second & static_cast<uint8_t>(~kind));
                 if (session->second == 0) {
@@ -844,6 +871,17 @@ namespace moq::fabric {
                 box.detached = static_cast<uint8_t>(box.detached | lost);
             }
         }
+
+        for (auto hold = announce_holds_.begin(); hold != announce_holds_.end();) {
+            hold->second.passed.erase(session_id);
+            hold = hold->second.passed.empty() ? announce_holds_.erase(hold) : std::next(hold);
+        }
+    }
+
+    void ForwardingBase::ExpireAnnounceHolds(std::chrono::steady_clock::time_point now)
+    {
+        std::lock_guard _(mutex_);
+        std::erase_if(announce_holds_, [&](const auto& hold) { return now - hold.second.since >= kAnnounceHold; });
     }
 
     void ForwardingBase::DropLearnedAnnounces(NodeIdValueType self)
