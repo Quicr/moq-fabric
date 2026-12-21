@@ -128,6 +128,8 @@ namespace moq::fabric {
         PeerAdminResult SetPeerMetric(const std::string& host, std::uint16_t port, std::uint64_t metric);
 
       private:
+        /// Joins the threads, disconnects every session and closes the listener. Safe to call twice.
+        void Stop();
         void NewPeerConnection(const std::shared_ptr<QuicConnection>& connection);
         void PeerConnectionClosed(uint64_t session_id);
         void CheckThread(int interval_ms);

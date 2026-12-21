@@ -2101,16 +2101,22 @@ namespace moq::fabric {
         info_base_->SetLocalNode(node_info_.id);
         LoadSubscribeSequences();
 
-        check_thr_ = std::thread(&Engine::CheckThread, this, static_cast<int>(config_.check_interval_ms));
-        channel_ttl_thr_ = std::thread(&Engine::ChannelTtlThread, this);
+        // A joinable thread left behind by a throw would terminate the process.
+        try {
+            check_thr_ = std::thread(&Engine::CheckThread, this, static_cast<int>(config_.check_interval_ms));
+            channel_ttl_thr_ = std::thread(&Engine::ChannelTtlThread, this);
 
-        server_endpoint_ = QuicEndpoint::Listen(config_.tls_cert_filename,
-                                                config_.tls_key_filename,
-                                                config_.listen_port,
-                                                [this](const auto& connection) { NewPeerConnection(connection); });
+            server_endpoint_ = QuicEndpoint::Listen(config_.tls_cert_filename,
+                                                    config_.tls_key_filename,
+                                                    config_.listen_port,
+                                                    [this](const auto& connection) { NewPeerConnection(connection); });
 
-        for (const auto& [host, port] : config_.peers) {
-            CreatePeerSession(host, port);
+            for (const auto& [host, port] : config_.peers) {
+                CreatePeerSession(host, port);
+            }
+        } catch (...) {
+            Stop();
+            throw;
         }
     }
 
@@ -2120,6 +2126,11 @@ namespace moq::fabric {
     }
 
     Engine::~Engine()
+    {
+        Stop();
+    }
+
+    void Engine::Stop()
     {
         // Stop threads
         stop_ = true;

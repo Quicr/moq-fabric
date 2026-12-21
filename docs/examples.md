@@ -490,7 +490,7 @@ The binaries cover announce, subscribe, datagram `SendData`, node channels, and 
 | `pass --peer host:port` | The producer or subscriber has nobody to dial. |
 | `--remote-id must be a.b:c.d ...` | `moq_fabric_peer` was given an id that is neither four 16-bit parts nor a plain number. |
 | No `opened channel` line on the run given `--remote` | No connected direct peer has that `--node-id` label. Through a relay, use `--remote-id`. |
-| `picoquic network thread failed to bind` | `--listen` is already taken. Pick another port. |
+| `The picoquic network thread could not start on UDP port ...` | `--listen` is already taken. Pick another port. |
 | `Failed to resolve peer` | `--peer` host does not resolve. |
 | `Failed to create picoquic context; check the certificate and key files` | The library could not load the pair. The example check normally reports the specific problem first. |
 

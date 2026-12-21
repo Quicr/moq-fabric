@@ -820,7 +820,7 @@ Pass certificate and key paths. `make cert` writes a development pair under `bui
 
 ## Errors
 
-`PeerManager`'s constructor throws `std::runtime_error` when the QUIC context cannot be created, the network thread cannot start, or the listen port cannot be bound. A missing or unreadable certificate or key produces `Failed to create picoquic context; check the certificate and key files`. A port already in use produces `picoquic network thread failed to bind`.
+`PeerManager`'s constructor throws `std::runtime_error` when the QUIC context cannot be created, the network thread cannot start, or the listen port cannot be bound. A missing or unreadable certificate or key produces `Failed to create picoquic context; check the certificate and key files`. A port already in use produces `The picoquic network thread could not start on UDP port <port> (picoquic error <code>)`.
 
 An outbound host that does not resolve is logged as `Failed to connect to peer`, left disconnected, and dialed again on `check_interval_ms`. `AddPeer` still returns `ok == true` for that address. `AddPeer`, `RemovePeer`, `SetPeerMetric`, and `RestartPeer` leave `ok` false for a duplicate or a missing address and put the reason in `message`.
 
