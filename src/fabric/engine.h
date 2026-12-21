@@ -166,6 +166,8 @@ namespace moq::fabric {
         std::vector<LocatedPeer> AdminTargets(const std::string& host, std::uint16_t port);
         void RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase);
         void ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key);
+        /// Dials the peer again and stores the session under its new id before the handshake starts.
+        void DialAgain(const std::shared_ptr<PeerSession>& session);
         void DialAfterInboundLoss(const std::string& remote_host);
         void EraseRedial(const std::string& host, std::uint16_t port);
         static std::string PeerAddressText(const std::string& host, std::uint16_t port);

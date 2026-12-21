@@ -2721,38 +2721,10 @@ namespace moq::fabric {
                     }
                 }
 
-                struct Rekey
-                {
-                    PeerSessionId old_id{ 0 };
-                    PeerSessionId new_id{ 0 };
-                    std::shared_ptr<PeerSession> session;
-                };
-                std::vector<Rekey> rekey;
                 for (const auto& sess : reconnect) {
-                    const auto old_id = sess->GetSessionId();
-                    // Reconnect replaces the endpoint, so the connection id changes.
-                    SPDLOG_LOGGER_INFO(LOGGER, "Peer session {} disconnected, reconnecting", old_id);
-                    sess->Connect();
-                    const auto new_id = sess->GetSessionId();
-                    if (new_id == 0) {
-                        continue;
-                    }
-                    if (new_id != old_id) {
-                        rekey.push_back(Rekey{ old_id, new_id, sess });
-                    }
-                    sess->Begin();
-                }
-
-                if (!rekey.empty()) {
-                    std::lock_guard lock(mutex_);
-                    for (const auto& item : rekey) {
-                        const auto it = client_peer_sessions_.find(item.old_id);
-                        if (it == client_peer_sessions_.end() || it->second != item.session) {
-                            continue;
-                        }
-                        client_peer_sessions_.erase(it);
-                        client_peer_sessions_.try_emplace(item.new_id, item.session);
-                    }
+                    SPDLOG_LOGGER_INFO(
+                      LOGGER, "Peer {} is down, dialing", PeerAddressText(sess->peer_host_, sess->peer_port_));
+                    DialAgain(sess);
                 }
 
                 std::vector<PendingDial> pending;
@@ -3534,30 +3506,47 @@ namespace moq::fabric {
 
             if (erase) {
                 auto& table = inbound ? server_peer_sessions_ : client_peer_sessions_;
-                const auto it = table.find(map_key);
-                if (it != table.end() && it->second == session) {
-                    table.erase(it);
-                }
+                std::erase_if(table, [&](const auto& entry) { return entry.second == session; });
             }
+        }
+
+        if (erase) {
+            // The check thread can dial again before the erase.
+            session->Disconnect();
         }
     }
 
     void Engine::ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key)
     {
         RetireSession(session, map_key, false);
-        session->Connect();
-        auto new_id = session->GetSessionId();
+        DialAgain(session);
+    }
 
+    void Engine::DialAgain(const std::shared_ptr<PeerSession>& session)
+    {
+        session->Connect();
+
+        bool found{ false };
         {
             std::lock_guard lock(mutex_);
-            const auto it = client_peer_sessions_.find(map_key);
-            if (it != client_peer_sessions_.end() && it->second == session) {
-                client_peer_sessions_.erase(it);
-                if (new_id == 0) {
-                    new_id = next_placeholder_--;
+            // Another thread can change the session's key during the dial.
+            const auto it = std::find_if(client_peer_sessions_.begin(),
+                                         client_peer_sessions_.end(),
+                                         [&](const auto& entry) { return entry.second == session; });
+            if (it != client_peer_sessions_.end()) {
+                found = true;
+                // The id is 0 when the dial failed. The session keeps its key until a dial succeeds.
+                if (const auto new_id = session->GetSessionId(); new_id != 0) {
+                    client_peer_sessions_.erase(it);
+                    client_peer_sessions_.emplace(new_id, session);
                 }
-                client_peer_sessions_.emplace(new_id, session);
             }
+        }
+
+        if (!found) {
+            // The peer was removed during the dial.
+            session->Disconnect();
+            return;
         }
 
         session->Begin();
