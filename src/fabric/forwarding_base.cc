@@ -50,9 +50,12 @@ namespace moq::fabric {
             return distance >= 1 && distance <= 32767;
         }
 
+        constexpr uint8_t kNamespaceKind = 0x1;
+        constexpr uint8_t kTrackKind = 0x2;
+
         uint8_t AnnounceKind(const AnnounceInfo& announce_info)
         {
-            return (announce_info.details.flags & 1) != 0 ? static_cast<uint8_t>(0x1) : static_cast<uint8_t>(0x2);
+            return (announce_info.details.flags & 1) != 0 ? kNamespaceKind : kTrackKind;
         }
     } // namespace
 
@@ -526,6 +529,16 @@ namespace moq::fabric {
         record.discard_at.reset();
     }
 
+    void ForwardingBase::SeedAnnounceSequence(TrackKey track,
+                                              NodeIdValueType source,
+                                              std::uint8_t kind,
+                                              std::uint16_t seq,
+                                              std::uint16_t epoch)
+    {
+        std::lock_guard _(mutex_);
+        announce_seq_[{ track, source, kind }] = SequenceRecord{ .epoch = epoch, .seq = seq };
+    }
+
     std::vector<SavedSubscribeSequence> ForwardingBase::SequencesFor(NodeIdValueType source)
     {
         std::lock_guard _(mutex_);
@@ -535,6 +548,12 @@ namespace moq::fabric {
         for (const auto& [key, record] : subscribe_seq_) {
             if (key.second == source) {
                 rows.push_back(SavedSubscribeSequence{ key.first, record.epoch, record.seq });
+            }
+        }
+        for (const auto& [key, record] : announce_seq_) {
+            const auto& [track, from, kind] = key;
+            if (from == source) {
+                rows.push_back(SavedSubscribeSequence{ track, record.epoch, record.seq, kind });
             }
         }
         return rows;
@@ -575,6 +594,11 @@ namespace moq::fabric {
                 record.discard_at = deadline;
             }
         }
+        for (auto& [key, record] : announce_seq_) {
+            if (std::get<1>(key) == source && (!record.discard_at || deadline < *record.discard_at)) {
+                record.discard_at = deadline;
+            }
+        }
     }
 
     void ForwardingBase::NoteSourceReachableUnlocked(NodeIdValueType /*source*/)
@@ -602,6 +626,19 @@ namespace moq::fabric {
                     subscribes_.erase(track);
                 }
             }
+        }
+
+        // An announce still stored keeps its sequence.
+        for (auto it = announce_seq_.begin(); it != announce_seq_.end();) {
+            const auto& [track, source, kind] = it->first;
+            bool stored = false;
+            if (const auto by_source = announces_.find(track); by_source != announces_.end()) {
+                if (const auto entry = by_source->second.find(source); entry != by_source->second.end()) {
+                    stored = (entry->second.details.kinds & kind) != 0;
+                }
+            }
+            const auto& discard_at = it->second.discard_at;
+            it = !stored && discard_at && now >= *discard_at ? announce_seq_.erase(it) : std::next(it);
         }
     }
 
@@ -676,12 +713,20 @@ namespace moq::fabric {
         const uint8_t kind = AnnounceKind(announce_info);
         const auto hash = announce_info.track.Key();
         const auto source_id = announce_info.track.source_node_id;
+        bool newer = false;
         if (session_id) {
-            // This session has not passed on the origin's withdraw, so this may be a copy of the
-            // announce it ended.
-            if (const auto hold = announce_holds_.find({ hash, source_id, kind });
-                hold != announce_holds_.end() && !hold->second.passed.contains(*session_id)) {
+            auto [mark, first] = announce_seq_.try_emplace({ hash, source_id, kind });
+            auto& record = mark->second;
+            const bool same = !first && announce_info.details.seq == record.seq;
+            // A different epoch is a reset, as for a subscribe. An equal sequence is another copy of
+            // the same advertisement, unless the origin has withdrawn it.
+            if (!first && (announce_info.details.epoch != record.epoch ||
+                           (same ? record.withdrawn : !SequenceIsNewer(announce_info.details.seq, record.seq)))) {
                 return false;
+            }
+            if (!same) {
+                newer = true;
+                record = SequenceRecord{ .epoch = announce_info.details.epoch, .seq = announce_info.details.seq };
             }
         }
         auto& by_source = announces_[hash];
@@ -707,6 +752,13 @@ namespace moq::fabric {
 
         if (session_id) {
             auto& box = announce_carriers_[hash][source_id];
+            if (newer) {
+                // The sessions that carried the older advertisement have not sent this one.
+                for (auto session = box.sessions.begin(); session != box.sessions.end();) {
+                    session->second = static_cast<uint8_t>(session->second & static_cast<uint8_t>(~kind));
+                    session = session->second == 0 ? box.sessions.erase(session) : std::next(session);
+                }
+            }
             auto& held = box.sessions[*session_id];
             held = static_cast<uint8_t>(held | kind);
             box.detached = static_cast<uint8_t>(box.detached & static_cast<uint8_t>(~kind));
@@ -714,7 +766,7 @@ namespace moq::fabric {
 
         if (have) {
             if ((existing->second.details.kinds & kind) != 0) {
-                return false;
+                return newer;
             }
             existing->second.details.kinds |= kind;
             return true;
@@ -747,14 +799,22 @@ namespace moq::fabric {
         const uint8_t kind = AnnounceKind(announce_info);
         const auto hash = announce_info.track.Key();
         const auto source_id = announce_info.track.source_node_id;
-        const bool origin_withdraw = (announce_info.details.flags & AnnounceDetails::kOriginWithdraw) != 0;
-        if (session_id && origin_withdraw) {
-            // Copies of the ended announce may still be on their way, whether or not this node has it.
-            auto [hold, started] = announce_holds_.try_emplace({ hash, source_id, kind });
-            if (started) {
-                hold->second.since = std::chrono::steady_clock::now();
+        // A newer sequence is the origin's withdrawal and ends every session's copy. An equal one is
+        // from a relay that no longer reaches the source, and ends only the copy that relay sent.
+        bool ended = false;
+        if (session_id) {
+            const auto mark = announce_seq_.find({ hash, source_id, kind });
+            if (mark == announce_seq_.end() || announce_info.details.epoch != mark->second.epoch) {
+                return false;
             }
-            hold->second.passed.insert(*session_id);
+            ended = SequenceIsNewer(announce_info.details.seq, mark->second.seq);
+            if (ended) {
+                // Kept after the announce is gone, so a delayed older advertisement cannot restore it.
+                mark->second.seq = announce_info.details.seq;
+                mark->second.withdrawn = true;
+            } else if (announce_info.details.seq != mark->second.seq || mark->second.withdrawn) {
+                return false;
+            }
         }
 
         auto anno_it = announces_.find(hash);
@@ -776,12 +836,11 @@ namespace moq::fabric {
             }
         }
 
-        if (session_id) {
+        if (session_id && box == nullptr) {
             // Not learned from a peer. A local publish stays until this node withdraws it.
-            if (box == nullptr) {
-                return false;
-            }
-
+            return false;
+        }
+        if (session_id && !ended) {
             bool held = false;
             if (auto session = box->sessions.find(*session_id); session != box->sessions.end() &&
                                                                  (session->second & kind) != 0) {
@@ -797,24 +856,15 @@ namespace moq::fabric {
                 still = static_cast<uint8_t>(still | bits);
             }
             if ((still & kind) != 0) {
-                // Another session still advertises it. The origin's withdraw ends that copy too,
-                // unless this session had none: the other copy then came from a later announce.
-                if (!origin_withdraw || !held) {
-                    return false;
-                }
-            } else if (!held && (box->detached & kind) == 0) {
-                // Nobody left is advertising it. A session that dropped earlier leaves the kind
-                // detached so this withdraw can finish it. A session that never carried it cannot.
+                return false;
+            }
+            // Nobody left is advertising it. A session that dropped earlier leaves the kind
+            // detached so this withdraw can finish it. A session that never carried it cannot.
+            if (!held && (box->detached & kind) == 0) {
                 return false;
             }
             box->detached = static_cast<uint8_t>(box->detached & static_cast<uint8_t>(~kind));
-            if (origin_withdraw) {
-                // Each other session may still send a copy of the announce this withdraw ends.
-                announce_holds_[{ hash, source_id, kind }] =
-                  AnnounceHold{ .passed = { *session_id }, .since = std::chrono::steady_clock::now() };
-            }
-        }
-        if (box != nullptr && (!session_id || origin_withdraw)) {
+        } else if (box != nullptr) {
             for (auto session = box->sessions.begin(); session != box->sessions.end();) {
                 session->second = static_cast<uint8_t>(session->second & static_cast<uint8_t>(~kind));
                 if (session->second == 0) {
@@ -871,17 +921,57 @@ namespace moq::fabric {
                 box.detached = static_cast<uint8_t>(box.detached | lost);
             }
         }
-
-        for (auto hold = announce_holds_.begin(); hold != announce_holds_.end();) {
-            hold->second.passed.erase(session_id);
-            hold = hold->second.passed.empty() ? announce_holds_.erase(hold) : std::next(hold);
-        }
     }
 
-    void ForwardingBase::ExpireAnnounceHolds(std::chrono::steady_clock::time_point now)
+    void ForwardingBase::NextAnnounceSequence(AnnounceInfo& announce_info, bool withdraw)
     {
         std::lock_guard _(mutex_);
-        std::erase_if(announce_holds_, [&](const auto& hold) { return now - hold.second.since >= kAnnounceHold; });
+
+        const uint8_t kind = AnnounceKind(announce_info);
+        const auto hash = announce_info.track.Key();
+        const auto source_id = announce_info.track.source_node_id;
+        bool stored = false;
+        if (const auto by_source = announces_.find(hash); by_source != announces_.end()) {
+            if (const auto source = by_source->second.find(source_id); source != by_source->second.end()) {
+                stored = (source->second.details.kinds & kind) != 0;
+            }
+        }
+
+        auto& record = announce_seq_[{ hash, source_id, kind }];
+        if (withdraw == stored) {
+            record.seq = static_cast<std::uint16_t>(record.seq + 1);
+            record.withdrawn = withdraw;
+        }
+        announce_info.details.epoch = record.epoch;
+        announce_info.details.seq = record.seq;
+    }
+
+    std::vector<AnnounceInfo> ForwardingBase::AnnounceMessages(const AnnounceInfo& stored)
+    {
+        std::lock_guard _(mutex_);
+
+        uint8_t kinds = stored.details.kinds;
+        if (kinds == 0) {
+            kinds = AnnounceKind(stored);
+        }
+
+        std::vector<AnnounceInfo> messages;
+        messages.reserve(2);
+        for (const uint8_t kind : { kTrackKind, kNamespaceKind }) {
+            if ((kinds & kind) == 0) {
+                continue;
+            }
+            auto message = stored;
+            message.details.flags = kind == kNamespaceKind ? static_cast<uint8_t>(message.details.flags | 1)
+                                                           : static_cast<uint8_t>(message.details.flags & ~1);
+            if (const auto mark = announce_seq_.find({ stored.track.Key(), stored.track.source_node_id, kind });
+                mark != announce_seq_.end()) {
+                message.details.epoch = mark->second.epoch;
+                message.details.seq = mark->second.seq;
+            }
+            messages.push_back(std::move(message));
+        }
+        return messages;
     }
 
     void ForwardingBase::DropLearnedAnnounces(NodeIdValueType self)
@@ -953,7 +1043,6 @@ namespace moq::fabric {
 
     std::set<NodeIdValueType> ForwardingBase::GetNamespaceAnnounceIds(ScopeId scope_id, const NameSpace& name_space)
     {
-        constexpr uint8_t kNamespaceKind = 0x1;
         std::set<NodeIdValueType> ids;
         std::lock_guard _(mutex_);
 
@@ -1139,10 +1228,10 @@ namespace moq::fabric {
             const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
-            out << "3 " << now << '\n';
+            out << "4 " << now << '\n';
             for (const auto& row : rows) {
                 out << row.track.scope_id.value << ' ' << row.track.fullname_hash << ' ' << row.epoch << ' ' << row.seq
-                    << '\n';
+                    << ' ' << static_cast<unsigned int>(row.announce) << '\n';
             }
             out.close();
             if (!out) {
@@ -1169,7 +1258,7 @@ namespace moq::fabric {
         int version = 0;
         long long stamp = 0;
         in >> version >> stamp;
-        if (!in || version < 1 || version > 3 || stamp <= 0) {
+        if (!in || version < 1 || version > 4 || stamp <= 0) {
             return {};
         }
         // The saved counter is still the last epoch and sequence this source sent, however old the file is.
@@ -1191,13 +1280,15 @@ namespace moq::fabric {
         }
 
         std::uint64_t scope_id = 0;
-        while ((version == 2 || in >> scope_id) && in >> hash >> epoch >> seq) {
-            if (epoch > 65535 || seq > 65535) {
+        unsigned int announce = 0;
+        while ((version == 2 || in >> scope_id) && in >> hash >> epoch >> seq && (version < 4 || in >> announce)) {
+            if (epoch > 65535 || seq > 65535 || announce > kTrackKind) {
                 continue;
             }
             rows.push_back(SavedSubscribeSequence{ TrackKey{ ScopeId{ scope_id }, hash },
                                                    static_cast<std::uint16_t>(epoch),
-                                                   static_cast<std::uint16_t>(seq) });
+                                                   static_cast<std::uint16_t>(seq),
+                                                   static_cast<std::uint8_t>(announce) });
         }
         return rows;
     }

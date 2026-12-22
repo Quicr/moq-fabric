@@ -115,32 +115,6 @@ namespace moq::fabric {
             info.details.seq =
               info.details.seq < 0xFFFF ? static_cast<uint16_t>(info.details.seq + 1) : static_cast<uint16_t>(0);
         }
-
-        // One stored announce can carry both kinds. An empty track name hashes the same as its
-        // namespace, and the record keeps the flags of whichever arrived first. A peer that connects
-        // later has to be sent each kind. The track goes first so a peer that keeps only the first
-        // message still has somewhere to deliver objects.
-        std::vector<AnnounceInfo> AnnounceMessages(const AnnounceInfo& stored)
-        {
-            uint8_t kinds = stored.details.kinds;
-            if (kinds == 0) {
-                kinds = (stored.details.flags & 1) != 0 ? static_cast<uint8_t>(0x1) : static_cast<uint8_t>(0x2);
-            }
-
-            std::vector<AnnounceInfo> messages;
-            messages.reserve(2);
-            if ((kinds & 0x2) != 0) {
-                auto track = stored;
-                track.details.flags = static_cast<uint8_t>(track.details.flags & static_cast<uint8_t>(~1));
-                messages.push_back(std::move(track));
-            }
-            if ((kinds & 0x1) != 0) {
-                auto name_space = stored;
-                name_space.details.flags = static_cast<uint8_t>(name_space.details.flags | 1);
-                messages.push_back(std::move(name_space));
-            }
-            return messages;
-        }
     }
 
     // ------------------------------------------------------------
@@ -480,9 +454,9 @@ namespace moq::fabric {
                                        : (source_gone ? info_base_->RemoveAnnounce(announce_info)
                                                       : info_base_->RemoveAnnounce(announce_info, peer_session_id));
         if (!updated && !withdraw) {
-            // A publisher has one encoding. The first announce keeps it. The session is
-            // recorded either way, so a later withdraw from this path is not the last copy,
-            // unless a hold after the origin's withdraw turned the announce away.
+            // A publisher has one encoding. The first announce keeps it. A copy of the stored
+            // advertisement records its session either way, so a later withdraw from this path is
+            // not the last copy. An older advertisement changes nothing.
             std::lock_guard lock(info_base_->mutex_);
             const auto stored = info_base_->announces_.find(announce_info.track.Key());
             if (stored != info_base_->announces_.end()) {
@@ -636,7 +610,7 @@ namespace moq::fabric {
                     // The source node is gone, so every session's copy is withdrawn. A withdraw
                     // from one live session does not do this while another session still has it.
                     for (auto& info : drop_announces) {
-                        for (const auto& message : AnnounceMessages(info)) {
+                        for (const auto& message : info_base_->AnnounceMessages(info)) {
                             AnnounceInfoReceived(peer_session_id, message, true, true);
                         }
                     }
@@ -1938,8 +1912,7 @@ namespace moq::fabric {
         ai.track.name_space = track_full_name.name_space;
         ai.track.name = track_full_name.name;
         ai.track.source_node_id = node_info_.id;
-        ai.details.flags =
-          static_cast<uint8_t>((publish_namespace ? 1 : 0) | (withdraw ? AnnounceDetails::kOriginWithdraw : 0));
+        ai.details.flags = publish_namespace ? 1 : 0;
 
         auto th = TrackHash(track_full_name);
         ai.track.fullname_hash = th.track_fullname_hash;
@@ -1961,6 +1934,7 @@ namespace moq::fabric {
             }
         }
         ai.details.encoding = encoding;
+        info_base_->NextAnnounceSequence(ai, withdraw);
 
         if (not withdraw) {
             info_base_->AddAnnounce(ai);
@@ -2076,6 +2050,8 @@ namespace moq::fabric {
         }
 
         ReportSubscribeEvents(lock);
+        lock.unlock();
+        SaveSubscribeSequences();
     }
 
     // -------------------------------------------------------------
@@ -2370,7 +2346,7 @@ namespace moq::fabric {
                 if (peer_session.remote_node_info_.id == anno_info.track.source_node_id)
                     continue; // Skip, don't send self or remote to self
 
-                for (const auto& message : AnnounceMessages(anno_info)) {
+                for (const auto& message : info_base_->AnnounceMessages(anno_info)) {
                     peer_session.SendAnnounceInfo(message);
                 }
             }
@@ -2625,7 +2601,11 @@ namespace moq::fabric {
         try {
             const auto rows = LoadSubscribeSequenceFile(SubscribeSequencePath(config_));
             for (const auto& row : rows) {
-                info_base_->SeedSequence(row.track, node_info_.id, row.seq, row.epoch);
+                if (row.announce != 0) {
+                    info_base_->SeedAnnounceSequence(row.track, node_info_.id, row.announce, row.seq, row.epoch);
+                } else {
+                    info_base_->SeedSequence(row.track, node_info_.id, row.seq, row.epoch);
+                }
             }
         } catch (const std::exception&) {
             // A missing or unreadable sequence file starts the counter at zero.
@@ -2705,7 +2685,6 @@ namespace moq::fabric {
 
         while (not stop_) {
             info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
-            info_base_->ExpireAnnounceHolds(std::chrono::steady_clock::now());
             SaveSubscribeSequences();
             ExpireChannelSns(std::chrono::steady_clock::now());
 

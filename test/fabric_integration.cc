@@ -1109,7 +1109,7 @@ namespace {
     std::vector<uint8_t> AnnounceTrackBytes(std::uint64_t source,
                                             const TrackName& track,
                                             bool withdraw,
-                                            uint8_t flags = 0)
+                                            std::uint16_t seq = 1)
     {
         AnnounceInfo info;
         info.track.source_node_id = source;
@@ -1117,7 +1117,7 @@ namespace {
         info.track.name_space = NameSpace(track.name_space);
         info.track.name = track.name;
         info.track.fullname_hash = PeerManager::HashTrack(track);
-        info.details.flags = flags;
+        info.details.seq = seq;
         return info.Serialize(true, withdraw);
     }
 
@@ -1778,6 +1778,28 @@ namespace {
         return { first, second };
     }
 
+    /// `count` relays, each peered with every other. Returns once each has identified all the others.
+    std::vector<std::unique_ptr<Relay>> FullMesh(const TestIdentity& identity, int count)
+    {
+        std::vector<std::unique_ptr<Relay>> relays;
+        for (int i = 0; i < count; ++i) {
+            std::vector<std::pair<std::string, uint16_t>> peers;
+            for (const auto& existing : relays) {
+                peers.emplace_back("127.0.0.1", existing->port());
+            }
+            relays.push_back(
+              std::make_unique<Relay>("mesh-" + std::to_string(i), NodeType::kEdge, std::move(peers), identity));
+        }
+        for (int i = 0; i < count; ++i) {
+            for (int j = 0; j < count; ++j) {
+                if (i != j) {
+                    REQUIRE(relays[i]->WaitIdentifiedPeer("mesh-" + std::to_string(j), kWait));
+                }
+            }
+        }
+        return relays;
+    }
+
     /// Sends datagrams in new groups until one arrives. A datagram sent while forwarding is
     /// still being rebuilt is dropped, so a single send is not enough after churn.
     bool SendUntilReceived(Relay& sender,
@@ -2303,23 +2325,7 @@ TEST_CASE("A track withdrawn as soon as it is announced leaves a full mesh")
     // The withdraw follows copies of the announce that the relays are still passing to each other.
     const TestIdentity identity;
     constexpr int kRelays = 5;
-
-    std::vector<std::unique_ptr<Relay>> relays;
-    for (int i = 0; i < kRelays; ++i) {
-        std::vector<std::pair<std::string, uint16_t>> peers;
-        for (const auto& existing : relays) {
-            peers.emplace_back("127.0.0.1", existing->port());
-        }
-        relays.push_back(
-          std::make_unique<Relay>("mesh-" + std::to_string(i), NodeType::kEdge, std::move(peers), identity));
-    }
-    for (int i = 0; i < kRelays; ++i) {
-        for (int j = 0; j < kRelays; ++j) {
-            if (i != j) {
-                REQUIRE(relays[i]->WaitIdentifiedPeer("mesh-" + std::to_string(j), kWait));
-            }
-        }
-    }
+    const auto relays = FullMesh(identity, kRelays);
 
     const auto track = MakeTrack("brief", "video");
     relays[0]->Publish(track, Bytes("x"));
@@ -2338,14 +2344,87 @@ TEST_CASE("A track withdrawn as soon as it is announced leaves a full mesh")
         }
         return count;
     };
-    // Copies the relays are still passing to each other must not bring the track back.
+    // Copies the relays are still passing to each other must not bring the track back. Each relay
+    // is told of the announce, the withdraw and the marker at most once.
     const auto settled = events();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     CHECK_MESSAGE(events() == settled, "the announce is still going round the mesh");
+    CHECK_LE(settled, 3 * (kRelays - 1));
     for (int i = 1; i < kRelays; ++i) {
         CHECK_FALSE_MESSAGE(relays[i]->HasTrack(track), "mesh-" << i << " kept the track");
         CHECK(relays[i]->node().OriginNodes(track).empty());
     }
+}
+
+TEST_CASE("A full mesh follows a publisher that withdraws and announces again at once")
+{
+    // Each change reaches the relays while copies of the one before are still passing between them.
+    const auto follow = [](int switches, bool end_announced) {
+        const TestIdentity identity;
+        constexpr int kRelays = 5;
+        const auto relays = FullMesh(identity, kRelays);
+        const auto track = MakeTrack("switch", "video");
+        relays[0]->Publish(track, Bytes("x"));
+        for (int i = 1; i < kRelays; ++i) {
+            REQUIRE(relays[i]->WaitTrack(track, kWait));
+        }
+
+        for (int i = 0; i < switches; ++i) {
+            relays[0]->WithdrawTrack(track);
+            relays[0]->Publish(track, Bytes("x"));
+        }
+        if (!end_announced) {
+            relays[0]->WithdrawTrack(track);
+        }
+        // Each relay has handled every change from the publisher once it has this.
+        const auto marker = MakeTrack("sync", "after-switches");
+        relays[0]->Publish(marker, Bytes("x"));
+        for (int i = 1; i < kRelays; ++i) {
+            REQUIRE(relays[i]->WaitTrack(marker, kWait));
+        }
+
+        // Copies the relays are still passing to each other must not change the outcome.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const std::vector<std::uint64_t> publisher{ relays[0]->node().LocalNodeId() };
+        for (int i = 1; i < kRelays; ++i) {
+            INFO("mesh-" << i);
+            CHECK(relays[i]->HasTrack(track) == end_announced);
+            CHECK(relays[i]->node().OriginNodes(track) == (end_announced ? publisher : std::vector<std::uint64_t>{}));
+        }
+    };
+
+    SUBCASE("once")
+    {
+        follow(1, true);
+    }
+    SUBCASE("four times, ending announced")
+    {
+        follow(4, true);
+    }
+    SUBCASE("four times, ending withdrawn")
+    {
+        follow(4, false);
+    }
+}
+
+TEST_CASE("A publisher that restarts announces again over its earlier withdraw")
+{
+    // The relay keeps the withdraw's sequence after the publisher leaves. The restarted publisher
+    // continues from its saved counter.
+    const TestIdentity identity;
+    Relay relay("edge-a", NodeType::kEdge, {}, identity);
+    const auto track = MakeTrack("live", "video");
+    {
+        Relay publisher("edge-pub", NodeType::kEdge, { { "127.0.0.1", relay.port() } }, identity);
+        publisher.Publish(track, Bytes("x"));
+        REQUIRE(relay.WaitTrack(track, kWait));
+        publisher.WithdrawTrack(track);
+        REQUIRE(relay.WaitTrackGone(track, kWait));
+    }
+
+    Relay publisher("edge-pub", NodeType::kEdge, { { "127.0.0.1", relay.port() } }, identity);
+    publisher.Publish(track, Bytes("x"));
+    CHECK(relay.WaitTrack(track, kWait));
 }
 
 TEST_CASE("An announce that another peer relays as well")
@@ -2362,9 +2441,10 @@ TEST_CASE("An announce that another peer relays as well")
     const auto other_id = RawNodeInfo("raw-other").id;
     const std::vector<std::uint64_t> from_origin{ origin_id };
     const auto track = MakeTrack("live", "video");
-    const auto announce = AnnounceTrackBytes(origin_id, track, false);
-    const auto relay_withdraw = AnnounceTrackBytes(origin_id, track, true);
-    const auto origin_withdraw = AnnounceTrackBytes(origin_id, track, true, AnnounceDetails::kOriginWithdraw);
+    // The origin's messages, in the order it sends them. A relay forwards each one unchanged.
+    const auto first = AnnounceTrackBytes(origin_id, track, false, 1);
+    const auto first_ended = AnnounceTrackBytes(origin_id, track, true, 2);
+    const auto second = AnnounceTrackBytes(origin_id, track, false, 3);
 
     // Returns once the relay has handled everything `peer` sent before.
     int markers = 0;
@@ -2374,38 +2454,38 @@ TEST_CASE("An announce that another peer relays as well")
         REQUIRE(relay.WaitTrack(marker, kWait));
     };
 
-    origin.SendControl(announce);
+    origin.SendControl(first);
     sync(origin, origin_id);
     REQUIRE(relay.HasTrack(track));
 
     SUBCASE("stays when that peer loses the origin, and goes with the origin's withdraw")
     {
-        other.SendControl(announce);
-        // other no longer reaches the origin.
-        other.SendControl(relay_withdraw);
+        other.SendControl(first);
+        // other no longer reaches the origin. Its withdrawal repeats the sequence it holds.
+        other.SendControl(AnnounceTrackBytes(origin_id, track, true, 1));
         sync(other, other_id);
         CHECK(relay.HasTrack(track));
         CHECK(relay.node().OriginNodes(track) == from_origin);
 
         // other reaches it again, then the origin ends the track.
-        other.SendControl(announce);
+        other.SendControl(first);
         sync(other, other_id);
-        origin.SendControl(origin_withdraw);
+        origin.SendControl(first_ended);
         CHECK(relay.WaitTrackGone(track, kWait));
         CHECK(relay.node().OriginNodes(track).empty());
     }
 
     SUBCASE("stays when the origin's withdraw is relayed after the origin announces again")
     {
-        other.SendControl(announce);
+        other.SendControl(first);
         sync(other, other_id);
         // The publisher restarts. other relays the withdraw after the origin's next announce.
-        origin.SendControl(origin_withdraw);
-        origin.SendControl(announce);
+        origin.SendControl(first_ended);
+        origin.SendControl(second);
         sync(origin, origin_id);
         REQUIRE(relay.HasTrack(track));
 
-        other.SendControl(origin_withdraw);
+        other.SendControl(first_ended);
         sync(other, other_id);
         CHECK(relay.HasTrack(track));
         CHECK(relay.node().OriginNodes(track) == from_origin);
@@ -2413,17 +2493,17 @@ TEST_CASE("An announce that another peer relays as well")
 
     SUBCASE("stays withdrawn when the relayed copy arrives after the withdraw")
     {
-        origin.SendControl(origin_withdraw);
+        origin.SendControl(first_ended);
         REQUIRE(relay.WaitTrackGone(track, kWait));
         // other sent its copy before the withdraw reached it.
-        other.SendControl(announce);
+        other.SendControl(first);
         sync(other, other_id);
         CHECK_FALSE(relay.HasTrack(track));
         CHECK(relay.node().OriginNodes(track).empty());
 
-        // other passes the withdraw on, and the publisher announces again.
-        other.SendControl(origin_withdraw);
-        other.SendControl(announce);
+        // other passes the withdraw on, then relays the origin's next announce.
+        other.SendControl(first_ended);
+        other.SendControl(second);
         sync(other, other_id);
         CHECK(relay.HasTrack(track));
         CHECK(relay.node().OriginNodes(track) == from_origin);

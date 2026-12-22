@@ -161,6 +161,8 @@ namespace moq::fabric {
         auto it = serialized_data.begin();
         const auto end = serialized_data.end();
 
+        details.epoch = Read<uint16_t>(it, end);
+        details.seq = Read<uint16_t>(it, end);
         track.source_node_id = Read<uint64_t>(it, end);
         track.scope_id = ScopeId{ Read<uint64_t>(it, end) };
         track.fullname_hash = Read<uint64_t>(it, end);
@@ -202,8 +204,8 @@ namespace moq::fabric {
     template<>
     uint32_t AnnounceInfo::SizeBytes() const
     {
-        return sizeof(track.source_node_id) + sizeof(track.scope_id.value) + sizeof(track.fullname_hash) +
-               NameSize(track) + 2;
+        return sizeof(details.epoch) + sizeof(details.seq) + sizeof(track.source_node_id) +
+               sizeof(track.scope_id.value) + sizeof(track.fullname_hash) + NameSize(track) + 2;
     }
 
     template<>
@@ -217,6 +219,8 @@ namespace moq::fabric {
             data.reserve(size);
         }
 
+        Append(data, details.epoch);
+        Append(data, details.seq);
         Append(data, track.source_node_id);
         Append(data, track.scope_id.value);
         Append(data, track.fullname_hash);

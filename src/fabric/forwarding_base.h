@@ -23,12 +23,15 @@
 
 namespace moq::fabric {
 
-    /// Last epoch and sequence this source sent for one track. Not a credential.
+    /// Last epoch and sequence this source sent for one track's subscribe, or for one kind of its
+    /// announce. Not a credential.
     struct SavedSubscribeSequence
     {
         TrackKey track;
         std::uint16_t epoch{ 0 };
         std::uint16_t seq{ 0 };
+        /// 0 for a subscribe. For an announce, the kind: 1 for a namespace, 2 for a track.
+        std::uint8_t announce{ 0 };
     };
 
     /**
@@ -180,10 +183,11 @@ namespace moq::fabric {
         void NoteSourceUnreachable(NodeIdValueType source, std::chrono::steady_clock::time_point now);
 
         /// The source is reachable again. Reachability does not cancel retention and does not move
-        /// its deadline. A greater subscribe sequence in the same epoch is what cancels it.
+        /// its deadline. A greater sequence in the same epoch is what cancels it.
         void NoteSourceReachable(NodeIdValueType source);
 
-        /// Drops sequences whose retention interval has ended.
+        /// Drops sequences whose retention interval has ended. An announce's sequence stays while the
+        /// announce is stored.
         void ExpireSubscribeSequences(std::chrono::steady_clock::time_point now);
 
         /// Greatest sequence accepted for this source and track, after applying retention.
@@ -195,7 +199,15 @@ namespace moq::fabric {
         /// Restores a counter learned before this process started. Does not install a subscribe.
         void SeedSequence(TrackKey track, NodeIdValueType source, std::uint16_t seq, std::uint16_t epoch = 0);
 
-        /// Counters this node has stored for subscribes it originated.
+        /// Restores an announce counter learned before this process started. `kind` is 1 for a
+        /// namespace and 2 for a track. Does not install an announce.
+        void SeedAnnounceSequence(TrackKey track,
+                                  NodeIdValueType source,
+                                  std::uint8_t kind,
+                                  std::uint16_t seq,
+                                  std::uint16_t epoch = 0);
+
+        /// Counters this node has stored for the subscribes and announces of `source`.
         std::vector<SavedSubscribeSequence> SequencesFor(NodeIdValueType source);
 
         /**
@@ -221,9 +233,13 @@ namespace moq::fabric {
          *
          * @details A local publish uses the single-argument form. A peer advertisement names
          *      the session that carried it. The same announce on another session stays one
-         *      entry, and a second copy does not count as new.
+         *      entry, and a second copy does not count as new. A peer advertisement is compared
+         *      with the stored sequence for its source and kind, as a subscribe is. A newer one
+         *      replaces the sessions that carried the older one. An equal one adds its session,
+         *      unless that sequence was withdrawn. An older one, or one from another epoch, is
+         *      ignored.
          *
-         * @returns True if this announcement kind was not stored before
+         * @returns True if this announcement kind was not stored before, or the advertisement is newer
          */
         bool AddAnnounce(const AnnounceInfo& announce_info);
         bool AddAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id);
@@ -231,34 +247,35 @@ namespace moq::fabric {
         /**
          * @brief Remove an announce from the info base
          *
-         * @details The session overload drops only that peer's advertisement. The kind stays
-         *      while another session still carries it. The single-argument form drops the kind
-         *      from every session, which is what a local unpublish and a gone source use.
-         *      A withdraw the origin sent (AnnounceDetails::kOriginWithdraw) drops the kind from
-         *      every session too, unless that peer had no copy while another session has one.
-         *      It also starts a hold on the kind: until the hold ends, AddAnnounce takes it only
-         *      from a session that has passed this withdraw on.
+         * @details The single-argument form drops the kind from every session, which is what a
+         *      local unpublish and a gone source use. The session overload compares the sequence.
+         *      A newer one is the origin's withdrawal: the kind goes from every session, and the
+         *      sequence is kept so an older advertisement cannot restore it. An equal one is from a
+         *      relay that no longer reaches the source. It drops only that peer's advertisement,
+         *      and the kind stays while another session still carries it. An older one is ignored.
          *
          * @returns True if the announcement kind was removed
          */
         bool RemoveAnnounce(const AnnounceInfo& announce_info);
         bool RemoveAnnounce(const AnnounceInfo& announce_info, PeerSessionId session_id);
 
-        /// How long a hold lasts. A peer that has not seen the origin's withdraw can still send a
-        /// copy of the ended announce. Taken as new, that copy would be forwarded round a cycle
-        /// again, ahead of the withdraw. This covers the time those copies take to arrive.
-        static constexpr std::chrono::seconds kAnnounceHold{ 10 };
+        /// Sets the epoch and sequence of this node's next message about its own announce. Adding or
+        /// removing the kind moves the sequence on. A repeat of the current state carries the
+        /// current sequence. Called before the AddAnnounce or RemoveAnnounce it describes.
+        void NextAnnounceSequence(AnnounceInfo& announce_info, bool withdraw);
 
-        /// Ends the holds that began kAnnounceHold or more before `now`.
-        void ExpireAnnounceHolds(std::chrono::steady_clock::time_point now);
+        /// One message for each kind of a stored announce, with the sequence stored for that kind.
+        /// An empty track name hashes the same as its namespace, so one record can hold both kinds.
+        /// The track goes first so a peer that keeps only the first message still has somewhere to
+        /// deliver objects.
+        std::vector<AnnounceInfo> AnnounceMessages(const AnnounceInfo& stored);
 
         /**
          * @brief Forget announces carried by a session that disconnected
          *
          * @details Kinds that no remaining session carries stay stored. The next explicit
          *      withdraw, or the source leaving the node table, removes them. A flap then
-         *      does not unpublish a track the application still has. A hold that only this
-         *      session had passed on ends, so a later announce on a new session is taken.
+         *      does not unpublish a track the application still has.
          */
         void DetachAnnounceSession(PeerSessionId session_id);
 
@@ -528,7 +545,7 @@ namespace moq::fabric {
         mutable std::recursive_mutex mutex_;
 
       private:
-        struct SubscribeSeqRecord
+        struct SequenceRecord
         {
             std::uint16_t epoch{ 0 };
             std::uint16_t seq{ 0 };
@@ -556,20 +573,13 @@ namespace moq::fabric {
         void ExpireSubscribeSequencesUnlocked(std::chrono::steady_clock::time_point now);
 
         NodeIdValueType local_node_id_{ 0 };
-        std::map<std::pair<TrackKey, NodeIdValueType>, SubscribeSeqRecord> subscribe_seq_;
+        std::map<std::pair<TrackKey, NodeIdValueType>, SequenceRecord> subscribe_seq_;
+        /// Sequences of announces, by track, source, and kind. A withdrawal's sequence outlives
+        /// the announce.
+        std::map<std::tuple<TrackKey, NodeIdValueType, uint8_t>, SequenceRecord> announce_seq_;
         /// Peer sessions that advertised each announce. A local publish has no entry, so a
         /// peer withdraw cannot erase it. Keyed like announces_.
         std::map<TrackKey, std::map<NodeIdValueType, AnnounceCarriers>> announce_carriers_;
-
-        /// Sessions that have passed on the origin's withdraw of one announce kind.
-        struct AnnounceHold
-        {
-            std::set<PeerSessionId> passed;
-            std::chrono::steady_clock::time_point since;
-        };
-
-        /// Keyed by track, source, and kind.
-        std::map<std::tuple<TrackKey, NodeIdValueType, uint8_t>, AnnounceHold> announce_holds_;
     };
 
     /// Writes scopes, track hashes, epochs, and sequence numbers. The file holds no credentials and no certificate.
@@ -578,7 +588,7 @@ namespace moq::fabric {
 
     /// Empty when the file is missing or unreadable. A readable file is returned at any age.
     /// The source still has the counter and continues from it. A version 1 file has no epoch and loads as epoch 0.
-    /// Versions 1 and 2 have no scope and load as scope 0.
+    /// Versions 1 and 2 have no scope and load as scope 0. Versions before 4 hold only subscribes.
     std::vector<SavedSubscribeSequence> LoadSubscribeSequenceFile(const std::filesystem::path& path);
 
 }
