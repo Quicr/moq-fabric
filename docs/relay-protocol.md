@@ -54,6 +54,7 @@ QUIC connections use the ALPN `moq-fabric-xx`. `xx` goes up by one with each cha
 | `moq-fabric` | Releases through 0.1.4 |
 | `moq-fabric-01` | Adds the scope ID to `SUBSCRIBE_INFO`, `ANNOUNCE_INFO`, and the data headers |
 | `moq-fabric-02` | Release 0.3.0. Message layouts are unchanged. Keeps 0.3.0 relays from peering with 0.2.x relays |
+| `moq-fabric-03` | Adds the epoch and sequence to `ANNOUNCE_INFO` |
 
 Each node presents the certificate and key loaded from the paths in its configuration. The endpoint does not configure a trust anchor, so the peer certificate is not validated. Certificate and key bytes stay in those files.
 
@@ -88,7 +89,7 @@ Either side may dial. Two relays that dial each other at the same time keep both
 `CONNECT` is the first control message from the dialer. `CONNECT_RESPONSE` is the first control message from the acceptor. On success the acceptor copies the dialer's node information into the session and both sides sync:
 
 1. Node information already stored, except this node, the remote node, and any node whose path already contains the remote node. The sender appends one path hop for this session before sending.
-2. Announcements whose source is not the remote node.
+2. Announcements whose source is not the remote node. Sync does not advance the announce sequence.
 3. Subscribes whose source is not the remote node. Sync does not advance the subscribe sequence.
 
 A subscribe whose source node is this node is ignored when it arrives. That drops an echo of a subscribe this node originated.
@@ -118,7 +119,7 @@ A withdraw names the full node information. The receiver drops the path learned 
 
 `SumMetric` is the node metric plus the metric on each hop. `SumSrtt` is the sum of the hop RTT fields. A direct advertisement has `SumSrtt` 0. The RTT of the direct session is written into the hop when this node forwards the advertisement, so the next relay sees it.
 
-After a source node leaves the node table, subscribe sequences for that source are kept for 30 seconds. This node's own sequences are kept until the process exits. The origin also writes them next to the configured certificate, in `subscribe-seq-<node id>`, or under the system temp directory when the certificate path has no directory. The file is local state. It is not a protocol message. A version 3 file stores the scope, track hash, epoch, and sequence so a restart continues the counter. A version 2 file has no scope and loads as scope 0.
+After a source node leaves the node table, subscribe and announce sequences for that source are kept for 30 seconds. The sequence of an announcement that is still stored stays with it. This node's own sequences are kept until the process exits. The origin also writes them next to the configured certificate, in `subscribe-seq-<node id>`, or under the system temp directory when the certificate path has no directory. The file is local state. It is not a protocol message. A version 4 file stores the scope, track hash, epoch, sequence, and announce kind (0 for a subscribe, 1 for a namespace, 2 for a track) so a restart continues each counter. A version 3 file has no announce kind and holds only subscribes. A version 2 file also has no scope and loads as scope 0.
 
 ## Names and hashes
 
@@ -145,7 +146,24 @@ Two namespaces share a prefix when they are in the same scope and every tuple ha
 
 An announcement advertises one track or one namespace. The originating node sets `source_node_id` to itself. Bit 0 of `flags` is set for a namespace and clear for a track. `encoding` is the publisher's MoQT draft: 16, 18, 22, or 23. A source keeps the first encoding stored for that name. An empty track name has the same hash as its namespace, and both announcements are delivered.
 
-There is no sequence number. A receiver stores the announcement by scope, full-name hash, and source. The same pair is not forwarded again. A withdraw removes that pair. A withdraw for a pair that is not stored is not forwarded.
+A receiver stores the announcement by scope, full-name hash, and source, and records each session that advertised it.
+
+| Field | Meaning |
+| --- | --- |
+| `epoch` | Names the sequence counter. This library sends `0` unless a saved counter restores another epoch |
+| `seq` | Order of advertisements and withdrawals of one kind of announcement inside that epoch |
+
+The origin keeps one counter for each scope, full-name hash, and kind. It increments `seq` when it advertises a kind it was not advertising, and when it withdraws one it was. Repeating either sends the same sequence. A relay that forwards the message leaves `seq` unchanged. Sync to a new session also leaves it unchanged.
+
+A receiver compares the sequence with the one stored for the same source and kind, as it does for a subscribe: only when the epochs are equal, and with the same wrap from `65535` to `0`. A different epoch is ignored while the stored epoch is kept.
+
+- A newer advertisement is stored and forwarded. It replaces the sessions that carried an older one.
+- An advertisement with the stored sequence is another copy. Its session is recorded, and it is not forwarded again.
+- A newer withdraw is the origin's. It removes the pair from every session, including copies that peers in a cycle forwarded to each other, and is forwarded once.
+- A withdraw with the stored sequence comes from a relay that no longer reaches the source. That relay sends the sequence it holds. The withdraw removes only the copy its session advertised, and the pair stays while another session still has one.
+- An older advertisement or withdraw is a delayed copy and is ignored.
+
+The receiver keeps the sequence of a withdraw after the pair is gone, so a delayed older advertisement cannot restore it. A withdraw for a pair that is not stored is not forwarded.
 
 The announcement carries the namespace bytes and the name bytes, so the next relay can rebuild the name and the hashes. The full-name hash on the wire is the hash the origin computed.
 
@@ -393,6 +411,8 @@ Types 8 and 9 use the same body. A withdraw uses type 9. Bit 0 of `flags` is 1 f
 ANNOUNCE_INFO {
     COMMON_CONTROL_HEADER,
 
+    epoch(2),
+    seq(2),
     source_node_id(8),
     scope_id(8),
     fullname_hash(8),
@@ -484,7 +504,7 @@ A receiver rejects a header whose `header_len` is below 2, past the end of the r
 sequenceDiagram
     participant A as Dialer
     participant B as Acceptor
-    A->>B: QUIC handshake, ALPN moq-fabric-02
+    A->>B: QUIC handshake, ALPN moq-fabric-03
     A->>B: Open bidirectional stream
     A->>B: CONNECT(mode=Both, node=A, path=[])
     B->>A: CONNECT_RESPONSE(code=0, node=B, path=[])

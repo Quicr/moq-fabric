@@ -197,6 +197,216 @@ TEST_CASE("Announce withdraw is per session")
     CHECK(base.prefix_lookup_announces_.empty());
 }
 
+namespace {
+    moq::fabric::AnnounceInfo Announce(const moq::fabric::FullName& full, std::uint8_t flags = 0)
+    {
+        moq::fabric::AnnounceInfo info;
+        info.track.fullname_hash = moq::fabric::TrackHash(full).track_fullname_hash;
+        info.track.name_space = full.name_space;
+        info.track.name = full.name;
+        info.track.source_node_id = 7;
+        info.details.flags = flags;
+        return info;
+    }
+
+    moq::fabric::AnnounceInfo At(moq::fabric::AnnounceInfo info, std::uint16_t seq)
+    {
+        info.details.seq = seq;
+        return info;
+    }
+}
+
+TEST_CASE("An origin withdraw ends every session's copy")
+{
+    using namespace moq::fabric;
+
+    // An empty track name has the same hash as its namespace, so both kinds share one record.
+    const auto full = FullName{ NameSpace{ "live"s }, {} };
+    const auto track = Announce(full);
+    const auto name_space = Announce(full, 1);
+
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(At(track, 1), 1));
+    CHECK_FALSE(base.AddAnnounce(At(track, 1), 2));
+    // The withdrawal carries the next sequence. It ends the track whichever session brings it first.
+    CHECK(base.RemoveAnnounce(At(track, 2), 3));
+    CHECK(base.announces_.empty());
+    CHECK(base.prefix_lookup_announces_.empty());
+    CHECK_FALSE(base.RemoveAnnounce(At(track, 2), 1));
+    CHECK_FALSE(base.AddAnnounce(At(track, 1), 2));
+    CHECK(base.announces_.empty());
+
+    // Ending the namespace leaves the track, and no session still holds the namespace.
+    CHECK(base.AddAnnounce(At(track, 3), 1));
+    CHECK(base.AddAnnounce(At(name_space, 1), 1));
+    CHECK_FALSE(base.AddAnnounce(At(name_space, 1), 2));
+    CHECK_FALSE(base.AddAnnounce(At(track, 3), 2));
+    CHECK(base.RemoveAnnounce(At(name_space, 2), 2));
+    CHECK(base.GetNamespaceAnnounceIds(ScopeId{}, full.name_space).empty());
+    CHECK_FALSE(base.announces_.empty());
+    CHECK_FALSE(base.RemoveAnnounce(At(name_space, 2), 1));
+    CHECK_FALSE(base.RemoveAnnounce(At(track, 3), 1));
+    CHECK(base.RemoveAnnounce(At(track, 3), 2));
+    CHECK(base.announces_.empty());
+
+    // Every carrier dropped. The withdrawal reaches this node on a new session.
+    CHECK(base.AddAnnounce(At(track, 5), 1));
+    base.DetachAnnounceSession(1);
+    CHECK(base.RemoveAnnounce(At(track, 6), 4));
+    CHECK(base.announces_.empty());
+}
+
+TEST_CASE("An older advertisement or withdrawal does not undo a newer one")
+{
+    using namespace moq::fabric;
+
+    const auto track = Announce(FullName{ NameSpace{ "live"s }, { 't' } });
+    const auto other = Announce(FullName{ NameSpace{ "live"s }, { 'u' } });
+
+    ForwardingBase base;
+    // The publisher withdraws and announces again. Session 1 brings both before session 2 relays the
+    // withdrawal and its copy of the first advertisement arrives.
+    CHECK(base.AddAnnounce(At(track, 1), 1));
+    CHECK(base.RemoveAnnounce(At(track, 2), 1));
+    CHECK(base.AddAnnounce(At(track, 3), 1));
+    CHECK_FALSE(base.RemoveAnnounce(At(track, 2), 2));
+    CHECK_FALSE(base.AddAnnounce(At(track, 1), 2));
+    CHECK_FALSE(base.announces_.empty());
+
+    // A withdrawal can arrive before the advertisement it follows.
+    CHECK(base.RemoveAnnounce(At(track, 5), 2));
+    CHECK_FALSE(base.AddAnnounce(At(track, 4), 1));
+    CHECK(base.announces_.empty());
+
+    // A different epoch is ignored while this one is kept.
+    auto reset = At(track, 6);
+    reset.details.epoch = 1;
+    CHECK_FALSE(base.AddAnnounce(reset, 1));
+    CHECK(base.AddAnnounce(At(track, 6), 1));
+
+    // A newer advertisement replaces the sessions that carried the older one.
+    CHECK(base.AddAnnounce(At(other, 1), 1));
+    CHECK_FALSE(base.AddAnnounce(At(other, 1), 2));
+    CHECK(base.AddAnnounce(At(other, 3), 3));
+    CHECK_FALSE(base.RemoveAnnounce(At(other, 1), 1));
+    CHECK(base.RemoveAnnounce(At(other, 3), 3));
+    CHECK(base.GetAnnounceIds(ScopeId{}, other.track.name_space, other.track.name, true).empty());
+}
+
+TEST_CASE("A relay's delayed copies of earlier changes do not bring back a withdrawn announce")
+{
+    using namespace moq::fabric;
+
+    const auto track = Announce(FullName{ NameSpace{ "live"s }, { 't' } });
+
+    // Relay B in a full mesh of origin O (session 1) and relay A (session 2). O publishes, withdraws,
+    // publishes again and withdraws again. B handles all of that from O before A's copies arrive.
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(At(track, 1), 1));
+    CHECK(base.RemoveAnnounce(At(track, 2), 1));
+    CHECK(base.AddAnnounce(At(track, 3), 1));
+    CHECK(base.RemoveAnnounce(At(track, 4), 1));
+
+    // A's stream, in its own order: its copy of the first publication, of the first withdraw, and
+    // of the second publication. A has already removed the track on B's relayed second withdraw,
+    // so it never relays O's second withdraw to B.
+    base.AddAnnounce(At(track, 1), 2);
+    base.RemoveAnnounce(At(track, 2), 2);
+    base.AddAnnounce(At(track, 3), 2);
+
+    // O's last word was a withdraw, so B must not hold the track.
+    CHECK(base.announces_.empty());
+}
+
+TEST_CASE("An announce that arrives on a new path after a withdraw is taken")
+{
+    using namespace moq::fabric;
+
+    const auto track = Announce(FullName{ NameSpace{ "live"s }, { 't' } });
+
+    // Relay B at the end of the chain O - A - B, where A is session 2.
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(At(track, 1), 2));
+    CHECK(base.RemoveAnnounce(At(track, 2), 2));
+
+    // The O - A link drops; A - B stays up. O connects straight to B (session 3) and announces again.
+    // A no longer reaches O, so this is the only copy B will ever be sent.
+    base.AddAnnounce(At(track, 3), 3);
+
+    // O is publishing, so B must hold the track.
+    CHECK_FALSE(base.announces_.empty());
+}
+
+TEST_CASE("A publisher's announce sequence moves on with each change")
+{
+    using namespace moq::fabric;
+
+    const auto full = FullName{ NameSpace{ "live"s }, {} };
+    const auto next = [](ForwardingBase& base, AnnounceInfo info, bool withdraw) {
+        base.NextAnnounceSequence(info, withdraw);
+        if (withdraw) {
+            base.RemoveAnnounce(info);
+        } else {
+            base.AddAnnounce(info);
+        }
+        return info.details.seq;
+    };
+
+    ForwardingBase base;
+    base.SetLocalNode(7);
+    CHECK_EQ(next(base, Announce(full), false), 1);
+    CHECK_EQ(next(base, Announce(full), false), 1);
+    CHECK_EQ(next(base, Announce(full, 1), false), 1);
+    CHECK_EQ(next(base, Announce(full), true), 2);
+    CHECK_EQ(next(base, Announce(full), true), 2);
+    CHECK_EQ(next(base, Announce(full), false), 3);
+
+    // The counters are written with the subscribe counters and restored by kind.
+    const auto rows = base.SequencesFor(7);
+    REQUIRE_EQ(rows.size(), 2);
+    const auto directory =
+      std::filesystem::temp_directory_path() / ("moq-fabric-seq-announce-" + std::to_string(std::rand()));
+    std::filesystem::create_directories(directory);
+    const auto path = directory / "subscribe-seq";
+    REQUIRE(SaveSubscribeSequenceFile(path, rows));
+    const auto loaded = LoadSubscribeSequenceFile(path);
+    std::filesystem::remove_all(directory);
+    REQUIRE_EQ(loaded.size(), 2);
+
+    ForwardingBase restarted;
+    restarted.SetLocalNode(7);
+    for (const auto& row : loaded) {
+        CHECK_NE(row.announce, 0);
+        restarted.SeedAnnounceSequence(row.track, 7, row.announce, row.seq, row.epoch);
+    }
+    CHECK_EQ(next(restarted, Announce(full), false), 4);
+    CHECK_EQ(next(restarted, Announce(full, 1), true), 1);
+}
+
+TEST_CASE("An announce sequence is kept until its source has been gone for the retention interval")
+{
+    using namespace moq::fabric;
+    using clock = std::chrono::steady_clock;
+
+    const auto track = Announce(FullName{ NameSpace{ "live"s }, { 't' } });
+    const auto other = Announce(FullName{ NameSpace{ "live"s }, { 'u' } });
+    const auto now = clock::now();
+
+    ForwardingBase base;
+    CHECK(base.AddAnnounce(At(track, 1), 1));
+    CHECK(base.RemoveAnnounce(At(track, 2), 1));
+    CHECK(base.AddAnnounce(At(other, 5), 1));
+    base.NoteSourceUnreachable(7, now);
+
+    base.ExpireSubscribeSequences(now + std::chrono::seconds(10));
+    CHECK_FALSE(base.AddAnnounce(At(track, 1), 2));
+
+    // The withdrawal is forgotten. The announce still stored keeps its sequence.
+    base.ExpireSubscribeSequences(now + ForwardingBase::kSubscribeSeqRetention);
+    CHECK(base.AddAnnounce(At(track, 1), 2));
+    CHECK_FALSE(base.AddAnnounce(At(other, 4), 2));
+}
+
 TEST_CASE("Announces with the same name in two scopes are separate")
 {
     using namespace moq::fabric;
