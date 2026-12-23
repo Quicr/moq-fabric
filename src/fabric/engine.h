@@ -169,9 +169,20 @@ namespace moq::fabric {
          *      dialer's source port and not the port the admin call names.
          */
         std::vector<LocatedPeer> AdminTargets(const std::string& host, std::uint16_t port);
+        /// The session's key in its map, or 0 when the map no longer holds it.
+        PeerSessionId MapKey(const std::shared_ptr<PeerSession>& session);
+        /**
+         * @brief Lock the session for a retire or a dial
+         * @details On the session's own packet thread the lock is only tried. The holder can be
+         *      waiting on that thread to close the connection.
+         */
+        std::unique_lock<std::mutex> LockDial(const std::shared_ptr<PeerSession>& session);
+        /// Caller holds the session's dial lock.
         void RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase);
+        /// Caller holds the session's dial lock.
         void ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key);
         /// Dials the peer again and stores the session under its new id before the handshake starts.
+        /// Caller holds the session's dial lock.
         void DialAgain(const std::shared_ptr<PeerSession>& session);
         void DialAfterInboundLoss(const std::string& remote_host);
         void EraseRedial(const std::string& host, std::uint16_t port);

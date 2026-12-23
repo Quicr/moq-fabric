@@ -2724,6 +2724,11 @@ namespace moq::fabric {
                 }
 
                 for (const auto& sess : reconnect) {
+                    const auto dial = LockDial(sess);
+                    // A restart can dial the session while this thread waits for it.
+                    if (!dial.owns_lock() || sess->Status() != PeerSession::StatusValue::kDisconnected) {
+                        continue;
+                    }
                     SPDLOG_LOGGER_INFO(
                       LOGGER, "Peer {} is down, dialing", PeerAddressText(sess->peer_host_, sess->peer_port_));
                     DialAgain(sess);
@@ -3536,6 +3541,27 @@ namespace moq::fabric {
         }
     }
 
+    PeerSessionId Engine::MapKey(const std::shared_ptr<PeerSession>& session)
+    {
+        std::lock_guard lock(mutex_);
+        auto& table = session->Inbound() ? server_peer_sessions_ : client_peer_sessions_;
+        for (const auto& [key, entry] : table) {
+            if (entry == session) {
+                return key;
+            }
+        }
+        return 0;
+    }
+
+    std::unique_lock<std::mutex> Engine::LockDial(const std::shared_ptr<PeerSession>& session)
+    {
+        // The holder can be closing the session's connection, which waits on that connection's loop.
+        if (session->OnLoopThread()) {
+            return std::unique_lock(session->DialMutex(), std::try_to_lock);
+        }
+        return std::unique_lock(session->DialMutex());
+    }
+
     void Engine::ReconnectDialed(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key)
     {
         RetireSession(session, map_key, false);
@@ -3774,8 +3800,21 @@ namespace moq::fabric {
             return result;
         }
 
+        bool busy{ false };
         for (const auto& peer : targets) {
-            RetireSession(peer.session, peer.key, true);
+            const auto dial = LockDial(peer.session);
+            if (!dial.owns_lock()) {
+                busy = true;
+                continue;
+            }
+            if (const auto key = MapKey(peer.session); key != 0) {
+                RetireSession(peer.session, key, true);
+            }
+        }
+        if (busy) {
+            result.message = "peer " + text + " is being restarted or removed by another call";
+            SPDLOG_LOGGER_WARN(LOGGER, "{}", result.message);
+            return result;
         }
         EraseRedial(address, port);
 
@@ -3811,6 +3850,17 @@ namespace moq::fabric {
         };
 
         for (const auto& peer : targets) {
+            const auto dial = LockDial(peer.session);
+            if (!dial.owns_lock()) {
+                append("Peer " + text + " is being restarted or removed by another call");
+                continue;
+            }
+            const auto key = MapKey(peer.session);
+            if (key == 0) {
+                append("Peer " + text + " was removed by another call");
+                continue;
+            }
+
             const bool connected = peer.session->Status() == PeerSession::StatusValue::kConnected;
             if (!connected) {
                 append("Peer " + text + " is not connected");
@@ -3818,11 +3868,11 @@ namespace moq::fabric {
 
             if (peer.inbound) {
                 const auto remote_host = peer.session->peer_host_;
-                RetireSession(peer.session, peer.key, true);
+                RetireSession(peer.session, key, true);
                 append("Disconnected peer " + text + " because it was accepted as inbound");
                 DialAfterInboundLoss(remote_host);
             } else {
-                ReconnectDialed(peer.session, peer.key);
+                ReconnectDialed(peer.session, key);
                 append("Restarted peer " + text);
             }
         }

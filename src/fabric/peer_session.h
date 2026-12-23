@@ -62,6 +62,12 @@ namespace moq::fabric {
         /// Close the QUIC connection. Outbound sessions also stop their packet loop.
         void Disconnect();
 
+        /// True on the packet thread of this session's connection.
+        bool OnLoopThread() const;
+
+        /// Held by the engine while it retires or dials this session, so those do not overlap.
+        std::mutex& DialMutex() { return dial_mutex_; }
+
         /// Inbound only. The connection was accepted by the server endpoint.
         void SetConnection(std::shared_ptr<QuicConnection> connection);
 
@@ -199,6 +205,8 @@ namespace moq::fabric {
 
       private:
         std::shared_ptr<QuicConnection> Connection() const;
+        /// Close a connection this session no longer uses, and stop its loop if it is a dial.
+        void Release(std::shared_ptr<QuicConnection> connection);
         /// The connection until the transport closes, else null.
         std::shared_ptr<QuicConnection> UsableConnection() const;
         bool IsUsable() const { return UsableConnection() != nullptr; }
@@ -256,6 +264,8 @@ namespace moq::fabric {
         /// packet thread reads them. Held only to copy or assign.
         mutable std::mutex connection_mutex_;
         std::shared_ptr<QuicConnection> connection_;
+
+        std::mutex dial_mutex_;
     };
 
 } // namespace moq::fabric
