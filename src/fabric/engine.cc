@@ -2435,7 +2435,7 @@ namespace moq::fabric {
             return false;
         }
 
-        const auto remote_id = session.remote_node_info_.id;
+        const auto remote_id = session.remote_node_id_.load(std::memory_order_acquire);
         if (remote_id == 0 || remote_id == node_id || node_id == 0 || node_id == node_info_.id) {
             return false;
         }
