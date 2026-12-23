@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace moq::fabric {
 
@@ -292,10 +293,7 @@ namespace moq::fabric {
             return;
         }
 
-        {
-            std::lock_guard lock(connection_mutex_);
-            connection_ = connection;
-        }
+        AdoptConnection(connection);
         SPDLOG_LOGGER_DEBUG(LOGGER, "Created peer session {}", connection->Id());
     }
 
@@ -308,17 +306,74 @@ namespace moq::fabric {
 
     void PeerSession::SetConnection(std::shared_ptr<QuicConnection> connection)
     {
-        std::lock_guard lock(connection_mutex_);
-        connection_ = std::move(connection);
+        AdoptConnection(std::move(connection));
     }
 
     void PeerSession::Attach(const std::shared_ptr<QuicConnection>& connection)
     {
-        {
-            std::lock_guard lock(connection_mutex_);
-            connection_ = connection;
-        }
+        AdoptConnection(connection);
         connection->SetHandlers(Handlers());
+    }
+
+    void PeerSession::AdoptConnection(std::shared_ptr<QuicConnection> connection)
+    {
+        {
+            std::lock_guard lock(report_mutex_);
+            reported_ = Reported::kNone;
+        }
+        last_session_id_.store(connection->Id());
+        std::lock_guard lock(connection_mutex_);
+        connection_ = std::move(connection);
+    }
+
+    bool PeerSession::BecomeConnected()
+    {
+        auto expected = StatusValue::kConnecting;
+        return status_.compare_exchange_strong(expected, StatusValue::kConnected);
+    }
+
+    void PeerSession::ReportUp()
+    {
+        const auto session_id = LastSessionId();
+        {
+            std::lock_guard lock(report_mutex_);
+            if (reported_ != Reported::kNone) {
+                return;
+            }
+            reported_ = Reported::kUp;
+            up_reporting_ = true;
+        }
+
+        manager_.SessionChanged(session_id, StatusValue::kConnected, remote_node_info_);
+
+        bool down = false;
+        PeerSessionId down_id = 0;
+        {
+            std::lock_guard lock(report_mutex_);
+            up_reporting_ = false;
+            down = std::exchange(down_after_up_, false);
+            down_id = down_after_up_id_;
+        }
+        if (down) {
+            manager_.SessionChanged(down_id, StatusValue::kDisconnected, remote_node_info_);
+        }
+    }
+
+    void PeerSession::ReportDown(PeerSessionId session_id)
+    {
+        {
+            std::lock_guard lock(report_mutex_);
+            if (reported_ == Reported::kDown) {
+                return;
+            }
+            reported_ = Reported::kDown;
+            if (up_reporting_) {
+                down_after_up_ = true;
+                down_after_up_id_ = session_id;
+                return;
+            }
+        }
+        manager_.SessionChanged(session_id, StatusValue::kDisconnected, remote_node_info_);
     }
 
     SubscribeNodeSetId PeerSession::NextSnsId()
@@ -724,15 +779,14 @@ namespace moq::fabric {
                                             static_cast<int>(version));
                         remote_node_info_ = connect.node_info;
 
-                        const bool became_connected =
-                          status_.exchange(StatusValue::kConnected) != StatusValue::kConnected;
+                        const bool became_connected = BecomeConnected();
                         if (became_connected) {
                             NoteConnected();
                         }
 
                         manager_.NodeReceived(GetSessionId(), connect.node_info, false);
                         if (became_connected) {
-                            manager_.SessionChanged(GetSessionId(), status_, remote_node_info_);
+                            ReportUp();
                         }
                         if (!IsUsable()) {
                             return;
@@ -752,15 +806,14 @@ namespace moq::fabric {
 
                             // Connected before node and subscribe sync so the better-path SNS can be
                             // sent on this session. Sending it while still connecting drops it.
-                            const bool became_connected =
-                              status_.exchange(StatusValue::kConnected) != StatusValue::kConnected;
+                            const bool became_connected = BecomeConnected();
                             if (became_connected) {
                                 NoteConnected();
                             }
 
                             manager_.NodeReceived(GetSessionId(), *connect_resp.node_info, false);
                             if (became_connected) {
-                                manager_.SessionChanged(GetSessionId(), status_, remote_node_info_);
+                                ReportUp();
                             }
                             if (!IsUsable()) {
                                 return;
@@ -927,9 +980,9 @@ namespace moq::fabric {
 
         if (is_inbound_) {
             SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is ready", conn_id);
-            if (status_.exchange(StatusValue::kConnected) != StatusValue::kConnected) {
+            if (BecomeConnected()) {
                 NoteConnected();
-                manager_.SessionChanged(GetSessionId(), status_, remote_node_info_);
+                ReportUp();
             }
             return;
         }
@@ -953,9 +1006,9 @@ namespace moq::fabric {
         }
         status_ = StatusValue::kDisconnected;
         metrics_.connect_time_us = 0;
-        const auto session_id = GetSessionId();
+        const auto session_id = LastSessionId();
         SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} is disconnected", session_id);
-        manager_.SessionChanged(session_id, status_, remote_node_info_);
+        ReportDown(session_id);
         if (is_inbound_) {
             manager_.PeerConnectionClosed(session_id);
         }

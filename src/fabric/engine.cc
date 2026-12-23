@@ -2797,7 +2797,7 @@ namespace moq::fabric {
          * not already seen it, to avoid withdrawing the peer's info twice.
          */
         if (peer_sess->Status() != PeerSession::StatusValue::kDisconnected) {
-            SessionChanged(session_id, PeerSession::StatusValue::kDisconnected, peer_sess->remote_node_info_);
+            peer_sess->ReportDown(session_id);
         }
 
         DialAfterInboundLoss(host);
@@ -3414,18 +3414,17 @@ namespace moq::fabric {
     void Engine::RetireSession(const std::shared_ptr<PeerSession>& session, PeerSessionId map_key, bool erase)
     {
         const auto status = session->Status();
-        const auto remote = session->remote_node_info_;
         const bool inbound = session->Inbound();
 
         session->Disconnect();
         session->MarkDisconnected();
 
         if (status != PeerSession::StatusValue::kDisconnected && map_key != 0) {
-            SessionChanged(map_key, PeerSession::StatusValue::kDisconnected, remote);
+            session->ReportDown(map_key);
         } else if (map_key != 0) {
-            // The transport already reported the close. That report can run after the QUIC
-            // connection is cleared, so its session id is 0 and it cannot retarget subscribers.
-            // Purge the real id here, then point the remaining nodes at the path that is left.
+            // The transport already reported the close. That report can run after the session
+            // left the maps, so it cannot find the session to retarget subscribers. Purge the
+            // map key here, then point the remaining nodes at the path that is left.
             std::set<NodeIdValueType> was_best;
             {
                 std::lock_guard lock(info_base_->mutex_);
