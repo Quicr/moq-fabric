@@ -237,6 +237,7 @@ namespace moq::fabric {
     {
         status_ = StatusValue::kConnecting;
         remote_node_info_ = {};
+        remote_node_id_.store(0, std::memory_order_release);
         metrics_.connect_time_us = 0;
 
         if (is_inbound_) {
@@ -584,7 +585,8 @@ namespace moq::fabric {
             return;
         }
 
-        connection->Send(control->id, msg, false);
+        // An advertisement and its withdrawal can come from two threads and must not swap.
+        connection->SendInOrder(control->id, msg);
     }
 
     void PeerSession::SendSns(const SubscribeNodeSet& sns, bool withdraw) const
@@ -707,6 +709,7 @@ namespace moq::fabric {
                                             static_cast<int>(connect.mode),
                                             static_cast<int>(version));
                         remote_node_info_ = connect.node_info;
+                        remote_node_id_.store(remote_node_info_.id, std::memory_order_release);
 
                         const bool became_connected =
                           status_.exchange(StatusValue::kConnected) != StatusValue::kConnected;
@@ -730,6 +733,7 @@ namespace moq::fabric {
 
                         if (connect_resp.error == ProtocolError::kNoError) {
                             remote_node_info_ = *connect_resp.node_info;
+                            remote_node_id_.store(remote_node_info_.id, std::memory_order_release);
 
                             // Connected before node and subscribe sync so the better-path SNS can be
                             // sent on this session. Sending it while still connecting drops it.

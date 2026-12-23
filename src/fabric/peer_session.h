@@ -219,6 +219,8 @@ namespace moq::fabric {
         const Config& config_;
         const NodeInfo node_info_;
         NodeInfo remote_node_info_;
+        /// remote_node_info_.id, for readers on other threads. 0 until the peer's node info arrives.
+        std::atomic<NodeIdValueType> remote_node_id_{ 0 };
 
         struct Metrics
         {

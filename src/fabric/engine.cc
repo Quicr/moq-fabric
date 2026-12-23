@@ -161,25 +161,22 @@ namespace moq::fabric {
         if (not withdraw) {
             const auto added = info_base_->AddNode(peer_session, node_info);
             if (added.best_changed || added.best_info_changed) {
-                // Append this node, not the advertised one. The path records who forwarded the
-                // advertisement so the next hop can prefer a lower metric and stop loops.
-                // PropagateNodeInfo replaces the hop metric with each egress session's metric.
-                auto adv_node_info = node_info;
-                adv_node_info.path.push_back(peer_session->ForwardPathItem());
-                PropagateNodeInfo(adv_node_info);
+                AdvertiseNode(node_info.id);
             }
             if (added.best_changed) {
                 MoveSubscriberToBest(node_info.id);
             }
         } else {
-            // Forward the withdraw only when this was the last path. Another session may still
-            // reach the node, and repeating the withdraw would erase that route.
-            const bool still_reachable = info_base_->RemoveNode(peer_session_id, node_info.id);
-            if (!still_reachable) {
-                auto adv_node_info = node_info;
-                adv_node_info.path.push_back(peer_session->ForwardPathItem());
-                PropagateNodeInfo(adv_node_info, true);
+            const auto removed = info_base_->RemoveNode(peer_session_id, node_info.id);
+            if (!removed.still_reachable) {
+                // Before the withdraw: a peer with another path answers it with that path and the
+                // source's subscribes.
                 ForwardWithdrawnSource(peer_session_id, node_info.id);
+                info_base_->DropAnnouncesFrom(node_info.id);
+            }
+            if (removed.was_best) {
+                AdvertiseNode(node_info.id);
+                MoveSubscriberToBest(node_info.id);
             }
         }
     } catch (const std::exception&) {
@@ -243,6 +240,12 @@ namespace moq::fabric {
         // A live session is required to accept a new advertisement. Retiring a source that has
         // already left the node table still drops the entry when the session is already gone.
         if (!peer_session && !ignore_sequence) {
+            return;
+        }
+
+        // Stored only while its source is reachable. A copy from a peer that has not heard that the
+        // source left would otherwise circulate. A new path to the source brings its subscribes.
+        if (!withdraw && !info_base_->nodes_best_.contains(subscribe_info.track.source_node_id)) {
             return;
         }
 
@@ -476,6 +479,13 @@ namespace moq::fabric {
 
         // A message from a session that is already gone is dropped. GetPeerSession throws.
         (void)GetPeerSession(peer_session_id);
+        if (!withdraw) {
+            // Stored only while its source is reachable, as a subscribe is.
+            std::lock_guard lock(info_base_->mutex_);
+            if (!info_base_->nodes_best_.contains(announce_info.track.source_node_id)) {
+                return;
+            }
+        }
         const bool updated = !withdraw ? info_base_->AddAnnounce(announce_info, peer_session_id)
                                        : (source_gone ? info_base_->RemoveAnnounce(announce_info)
                                                       : info_base_->RemoveAnnounce(announce_info, peer_session_id));
@@ -612,13 +622,6 @@ namespace moq::fabric {
                     SubscribeInfoReceived(peer_session_id, si, true, true);
                 }
 
-                // purged.nodes is every node this session was the last path to, including the
-                // peer that just disconnected. A replacement session keeps the node out of this
-                // list, so the withdraw is not sent over a route that is already back.
-                for (const auto& node : purged.nodes) {
-                    PropagateNodeInfo(node, true);
-                }
-
                 if (!gone.empty()) {
                     std::vector<AnnounceInfo> drop_announces;
                     {
@@ -639,6 +642,9 @@ namespace moq::fabric {
                         }
                     }
                 }
+
+                // After the source's state is dropped, as in NodeReceived.
+                AdvertiseAfterLoss(peer_session_id, gone, was_best);
 
                 // This session is no longer a carrier. A kind another session still advertises
                 // stays. A kind nobody else carries stays stored until an explicit withdraw.
@@ -2384,88 +2390,96 @@ namespace moq::fabric {
         }
     }
 
-    void Engine::PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw)
+    void Engine::AdvertiseNode(NodeIdValueType node_id)
     {
-        std::lock_guard _(mutex_);
+        std::lock_guard lock(mutex_);
+        std::lock_guard ib_lock(info_base_->mutex_);
 
-        auto send_one = [&](const std::shared_ptr<PeerSession>& peer_session) {
-            if (peer_session->remote_node_info_.id == node_info.id) {
-                return;
+        const auto route = info_base_->BestRoute(node_id);
+        const auto advertise = [&](PeerSession& session) {
+            // A peer that had lost the node dropped what came from it, and the node does not send
+            // that again.
+            if (AdvertiseNode(session, node_id, route) && !info_base_->ReachesNode(session.GetSessionId(), node_id)) {
+                SendSourceState(session, node_id);
             }
-            auto outbound = node_info;
-            if (!outbound.path.empty() && outbound.path.back().id == node_info_.id) {
-                outbound.path.back().metric = peer_session->AdvertisedMetric();
-            }
-            peer_session->SendNodeInfo(outbound, withdraw);
         };
-
-        auto server_it = server_peer_sessions_.find(peer_session_id);
-        if (server_it != server_peer_sessions_.end()) {
-            send_one(server_it->second);
-            return;
+        for (const auto& [_, session] : client_peer_sessions_) {
+            advertise(*session);
         }
-
-        auto client_it = client_peer_sessions_.find(peer_session_id);
-        if (client_it != client_peer_sessions_.end()) {
-            send_one(client_it->second);
-            return;
+        for (const auto& [_, session] : server_peer_sessions_) {
+            advertise(*session);
         }
     }
 
-    void Engine::PropagateNodeInfo(const NodeInfo& node_info, bool withdraw)
+    void Engine::AdvertiseAfterLoss(PeerSessionId lost_session_id,
+                                    const std::vector<NodeIdValueType>& gone,
+                                    const std::set<NodeIdValueType>& was_best)
     {
-        auto skip_node = [](const NodeInfo& node_a, const NodeInfo& node_b) -> bool {
-            if (node_a.id == node_b.id || node_b.id == 0 || node_a.id == 0)
-                return true;
+        {
+            std::lock_guard lock(mutex_);
+            advertised_nodes_.erase(lost_session_id);
+        }
+        auto nodes = was_best;
+        nodes.insert(gone.begin(), gone.end());
+        for (const auto node_id : nodes) {
+            AdvertiseNode(node_id);
+        }
+    }
 
-            for (auto& npi : node_a.path) {
-                if (npi.id == node_b.id) {
-                    return true;
-                }
-            }
-
+    bool Engine::AdvertiseNode(PeerSession& session,
+                               NodeIdValueType node_id,
+                               const std::optional<ForwardingBase::Route>& route)
+    {
+        const auto session_id = session.GetSessionId();
+        if (session_id == 0 || session.Status() != PeerSession::StatusValue::kConnected) {
             return false;
-        };
-
-        std::lock_guard _(mutex_);
-
-        // Advertise node info to peer
-        for (auto& [_, peer_session] : client_peer_sessions_) {
-            if (skip_node(node_info, peer_session->remote_node_info_))
-                continue;
-
-            auto outbound = node_info;
-            if (!outbound.path.empty() && outbound.path.back().id == node_info_.id) {
-                outbound.path.back().metric = peer_session->AdvertisedMetric();
-            }
-            peer_session->SendNodeInfo(outbound, withdraw);
-
-            SPDLOG_LOGGER_DEBUG(LOGGER,
-                                "Sending node info; id: {} contact: {} --> remote id: {} contact: {} withdraw: {}",
-                                node_info.id,
-                                node_info.contact,
-                                peer_session->remote_node_info_.id,
-                                peer_session->remote_node_info_.contact,
-                                withdraw);
         }
 
-        for (auto& [_, peer_session] : server_peer_sessions_) {
-            if (skip_node(node_info, peer_session->remote_node_info_))
-                continue;
+        const auto remote_id = session.remote_node_id_.load(std::memory_order_acquire);
+        if (remote_id == 0 || remote_id == node_id || node_id == 0 || node_id == node_info_.id) {
+            return false;
+        }
 
-            auto outbound = node_info;
-            if (!outbound.path.empty() && outbound.path.back().id == node_info_.id) {
-                outbound.path.back().metric = peer_session->AdvertisedMetric();
+        auto& sent = advertised_nodes_[session_id];
+        const auto last = sent.find(node_id);
+
+        // A path through the peer is of no use to it. Left with the one it was sent before, the two
+        // would keep each other's path to a node that has left.
+        const bool through_peer =
+          route && std::ranges::any_of(route->info.path, [&](const auto& hop) { return hop.id == remote_id; });
+        if (!route || through_peer) {
+            if (last != sent.end()) {
+                session.SendNodeInfo(last->second, true);
+                sent.erase(last);
             }
-            peer_session->SendNodeInfo(outbound, withdraw);
+            return false;
+        }
 
-            SPDLOG_LOGGER_DEBUG(LOGGER,
-                                "Sending node info; id: {} contact: {} --> remote id: {} --> contact: {} withdraw: {}",
-                                node_info.id,
-                                node_info.contact,
-                                peer_session->remote_node_info_.id,
-                                peer_session->remote_node_info_.contact,
-                                withdraw);
+        // The path records who forwarded the advertisement, with the metric of the session it leaves on.
+        auto outbound = route->info;
+        outbound.path.push_back(route->session->ForwardPathItem());
+        outbound.path.back().metric = session.AdvertisedMetric();
+        if (last != sent.end() && ForwardingBase::SameAdvertisement(last->second, outbound)) {
+            return false;
+        }
+
+        session.SendNodeInfo(outbound);
+        return sent.insert_or_assign(node_id, std::move(outbound)).second;
+    }
+
+    void Engine::SendSourceState(PeerSession& session, NodeIdValueType source)
+    {
+        for (const auto& [_, by_source] : info_base_->announces_) {
+            if (const auto it = by_source.find(source); it != by_source.end()) {
+                for (const auto& message : AnnounceMessages(it->second)) {
+                    session.SendAnnounceInfo(message);
+                }
+            }
+        }
+        for (auto& [_, by_source] : info_base_->subscribes_) {
+            if (const auto it = by_source.find(source); it != by_source.end()) {
+                session.SendSubscribeInfo(it->second, false, false);
+            }
         }
     }
 
@@ -2496,32 +2510,22 @@ namespace moq::fabric {
         return nullptr;
     }
 
-    void Engine::SendKnownNodes(PeerSession& peer_session)
+    void Engine::SendKnownNodes(PeerSession& session)
     {
-        decltype(info_base_->nodes_) nodes;
+        // Take the routes under info_base_->mutex_ and send after it is released.
+        std::vector<std::pair<NodeIdValueType, std::optional<ForwardingBase::Route>>> routes;
         {
-            std::lock_guard lock(info_base_->mutex_);
-            nodes = info_base_->nodes_;
-        }
-
-        for (auto [key, node_item] : nodes) {
-            if (key.first == peer_session.node_info_.id || key.second == peer_session.GetSessionId() ||
-                key.first == peer_session.remote_node_info_.id)
-                continue; // Skip, node is self, learned from peer, or peer is the node info
-
-            bool skip{ false };
-            for (auto& npi : node_item.node_info.path) {
-                if (npi.id == peer_session.remote_node_info_.id) {
-                    skip = true;
-                    break; // Skip, remote peer is in path
-                }
+            std::lock_guard ib_lock(info_base_->mutex_);
+            std::set<NodeIdValueType> known;
+            for (const auto& [key, _] : info_base_->nodes_) {
+                known.insert(key.first);
             }
-
-            if (skip)
-                continue;
-
-            node_item.node_info.path.push_back(peer_session.ForwardPathItem());
-            peer_session.SendNodeInfo(node_item.node_info);
+            for (const auto node_id : known) {
+                routes.emplace_back(node_id, info_base_->BestRoute(node_id));
+            }
+        }
+        for (const auto& [node_id, route] : routes) {
+            AdvertiseNode(session, node_id, route);
         }
     }
 
@@ -2549,6 +2553,7 @@ namespace moq::fabric {
 
         for (const auto id : changed) {
             MoveSubscriberToBest(id);
+            AdvertiseNode(id);
         }
     }
 
@@ -3477,7 +3482,9 @@ namespace moq::fabric {
             CloseSessionChannels(map_key, session, purged);
             for (const auto source : purged.gone) {
                 ForwardWithdrawnSource(map_key, source);
+                info_base_->DropAnnouncesFrom(source);
             }
+            AdvertiseAfterLoss(map_key, purged.gone, was_best);
             for (const auto node_id : was_best) {
                 if (node_id == node_info_.id || node_id == 0) {
                     continue;

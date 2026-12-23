@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -564,6 +565,18 @@ namespace {
         void Unsubscribe(TrackId track) { node_->Unsubscribe(track.scope, track.hash); }
 
         bool HasSubscribers(TrackId track) const { return node_->HasSubscribers(track.scope, track.hash); }
+
+        bool WaitNoSubscribers(TrackId track, std::chrono::milliseconds timeout) const
+        {
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            while (HasSubscribers(track)) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return true;
+        }
 
         /// Runs inside OnPeerSubscribe and OnPeerUnsubscribe. Set it before the peers connect.
         void OnSubscribeChange(std::function<void(bool subscribed)> hook)
@@ -2153,6 +2166,177 @@ TEST_CASE("No data callbacks arrive after SetDelegate(nullptr) settles")
     CHECK(counter.data == settled);
 }
 
+TEST_CASE("Relays drop a node that was attached to both of them")
+{
+    // a and b peer with each other, and x with both. Each then has a path to x through the other.
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-a", "live");
+    const auto id = PeerManager::HashTrack(track);
+    a.Publish(track, Bytes("from-a"));
+
+    auto x = std::make_unique<Relay>(
+      "edge-x",
+      NodeType::kEdge,
+      std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", a.port() }, { "127.0.0.1", b.port() } },
+      identity);
+    REQUIRE(a.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    REQUIRE(b.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    const auto x_track = MakeTrack("edge-x", "live");
+    x->Publish(x_track, Bytes("from-x"));
+    REQUIRE(b.WaitTrack(x_track, kWait));
+    x->Subscribe(track);
+    REQUIRE(x->WaitPayload(id, kWait));
+
+    x.reset();
+    CHECK_MESSAGE(a.WaitNoSubscribers(id, kWait), "a still has edge-x as a subscriber");
+
+    // A relay that joins now learns only what is left.
+    Relay late("edge-late", NodeType::kEdge, { { "127.0.0.1", b.port() } }, identity);
+    const auto marker = MakeTrack("edge-a", "marker");
+    REQUIRE(late.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    a.Publish(marker, Bytes("marker"));
+    REQUIRE(late.WaitTrack(marker, kWait));
+    CHECK_FALSE(late.WaitTrack(x_track, std::chrono::milliseconds(0)));
+}
+
+TEST_CASE("Relays in a loop drop a node that was attached to one of them")
+{
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    Relay c("edge-c", NodeType::kEdge, { { "127.0.0.1", a.port() }, { "127.0.0.1", b.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-c", PeerOrigin::kAccepted, kWait));
+    REQUIRE(b.WaitConnectedTo("edge-c", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-b", "live");
+    const auto id = PeerManager::HashTrack(track);
+    b.Publish(track, Bytes("from-b"));
+
+    auto x = std::make_unique<Relay>(
+      "edge-x", NodeType::kEdge, std::vector<std::pair<std::string, uint16_t>>{ { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    x->Subscribe(track);
+    REQUIRE(x->WaitPayload(id, kWait));
+
+    x.reset();
+    CHECK_MESSAGE(b.WaitNoSubscribers(id, kWait), "b still has edge-x as a subscriber");
+}
+
+TEST_CASE("A withdrawn path moves the subscriber to the path that is left")
+{
+    // a reaches d through c, the cheaper way, and through b. c has no other path to d, so it
+    // withdraws d from a when that link goes.
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    Relay c("edge-c", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    Relay d("edge-d", NodeType::kEdge, {}, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+    REQUIRE(a.WaitConnectedTo("edge-c", PeerOrigin::kAccepted, kWait));
+    REQUIRE(d.Add("127.0.0.1", c.port(), 150).ok);
+    REQUIRE(c.WaitConnectedTo("edge-d", PeerOrigin::kAccepted, kWait));
+    REQUIRE(d.Add("127.0.0.1", b.port(), 300).ok);
+    REQUIRE(b.WaitConnectedTo("edge-d", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-a", "live");
+    const auto id = PeerManager::HashTrack(track);
+    a.Publish(track, Bytes("from-a"));
+    REQUIRE(d.WaitTrack(track, kWait));
+    d.Subscribe(track);
+    REQUIRE(a.WaitSubscribeTracksAtLeast("edge-c", 1, kWait));
+
+    REQUIRE(d.Remove("127.0.0.1", c.port()).ok);
+    REQUIRE_MESSAGE(a.WaitSubscribeTracksAtLeast("edge-b", 1, kWait), "a did not move the subscriber to b");
+    a.Send(id, DataType::kNewStream, 2, Bytes("through-b"));
+    CHECK(d.WaitBytes(id, "through-b", kWait));
+}
+
+TEST_CASE("A relay that loses its only path to a subscriber gets the subscribe back with the next path")
+{
+    // a uses its path to x through b, so b is not told of a's own, dearer one. When x leaves b, b
+    // has no path until a advertises that one.
+    const TestIdentity identity;
+    Relay a("edge-a", NodeType::kEdge, {}, identity);
+    Relay b("edge-b", NodeType::kEdge, { { "127.0.0.1", a.port() } }, identity);
+    REQUIRE(a.WaitConnectedTo("edge-b", PeerOrigin::kAccepted, kWait));
+    Relay x("edge-x", NodeType::kEdge, {}, identity);
+    REQUIRE(x.Add("127.0.0.1", b.port()).ok);
+    REQUIRE(b.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+    REQUIRE(x.Add("127.0.0.1", a.port(), 1000).ok);
+    REQUIRE(a.WaitConnectedTo("edge-x", PeerOrigin::kAccepted, kWait));
+
+    const auto track = MakeTrack("edge-b", "live");
+    const auto id = PeerManager::HashTrack(track);
+    b.Publish(track, Bytes("from-b"));
+    REQUIRE(x.WaitTrack(track, kWait));
+    x.Subscribe(track);
+    REQUIRE(b.WaitSubscribeTracksAtLeast("edge-x", 1, kWait));
+
+    REQUIRE(x.Remove("127.0.0.1", b.port()).ok);
+    REQUIRE_MESSAGE(b.WaitSubscribeTracksAtLeast("edge-a", 1, kWait), "b did not get the subscribe back");
+    b.Send(id, DataType::kNewStream, 2, Bytes("through-a"));
+    CHECK(x.WaitBytes(id, "through-a", kWait));
+}
+
+TEST_CASE("A peer that identifies itself late is sent the nodes learned before")
+{
+    const TestIdentity identity;
+    Relay relay("edge-a", NodeType::kEdge, {}, identity);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<uint8_t> received;
+    std::promise<void> ready;
+    QuicConnection::Handlers handlers;
+    handlers.on_ready = [&] { ready.set_value(); };
+    handlers.on_stream = [&](uint64_t, bool, std::vector<uint8_t> data, bool) {
+        std::lock_guard lock(mu);
+        received.insert(received.end(), data.begin(), data.end());
+        cv.notify_all();
+    };
+    const auto dialer = QuicEndpoint::Dial(
+      identity.cert(), identity.key(), "127.0.0.1", relay.port(), std::move(handlers), std::string(kAlpn));
+    dialer->Start();
+    REQUIRE(ready.get_future().wait_for(kWait) == std::future_status::ready);
+    REQUIRE(relay.WaitPeersUp(1, kWait));
+
+    Relay other("edge-b", NodeType::kEdge, { { "127.0.0.1", relay.port() } }, identity);
+    // The relay answers edge-b once it has recorded it.
+    REQUIRE(other.WaitPeersUp(1, kWait));
+
+    const auto stream = dialer->OpenBidirectional(0);
+    REQUIRE(stream);
+    dialer->Send(stream->id, ConnectBytes("raw-late"), false);
+
+    const auto told = [&] {
+        for (auto rest = std::span<uint8_t>(received); rest.size() >= kCommonHeadersSize;) {
+            const auto type = static_cast<MsgType>(ValueOf<uint16_t>({ rest.begin() + 1, rest.begin() + 3 }));
+            const auto length = ValueOf<uint32_t>({ rest.begin() + 3, rest.begin() + 7 });
+            if (rest.size() < kCommonHeadersSize + length) {
+                break;
+            }
+            if (type == MsgType::kNodeInfoAdvertise &&
+                NodeInfo(rest.subspan(kCommonHeadersSize, length)).contact == "edge-b") {
+                return true;
+            }
+            rest = rest.subspan(kCommonHeadersSize + length);
+        }
+        return false;
+    };
+    {
+        std::unique_lock lock(mu);
+        CHECK_MESSAGE(cv.wait_for(lock, std::chrono::seconds(3), told), "the late peer was not told of edge-b");
+    }
+
+    dialer->SetHandlers({});
+    dialer->Close();
+    dialer->StopEndpoint();
+}
+
 TEST_CASE("Five relays in a full mesh deliver every track to every node")
 {
     const TestIdentity identity;
@@ -2378,6 +2562,87 @@ TEST_CASE("A relay refuses a dialer that offers a different ALPN")
     REQUIRE(released.control.WaitClosed(kWait));
     CHECK_EQ(released.control.PeerError(), kAlpnMismatch);
     CHECK_FALSE(listener.HasIdentifiedPeer("raw-released"));
+}
+
+TEST_CASE("Sends from two threads arrive in order")
+{
+    const TestIdentity identity;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string received;
+    QuicConnection::Handlers handlers;
+    handlers.on_stream = [&](uint64_t, bool, std::vector<uint8_t> data, bool) {
+        std::lock_guard lock(mu);
+        received.append(data.begin(), data.end());
+        cv.notify_all();
+    };
+    std::shared_ptr<QuicConnection> accepted;
+    const auto port = EphemeralPort();
+    const auto listener =
+      QuicEndpoint::Listen(identity.cert(), identity.key(), port, [&](const std::shared_ptr<QuicConnection>& conn) {
+          conn->SetHandlers(handlers);
+          std::lock_guard lock(mu);
+          accepted = conn;
+      });
+
+    std::promise<void> ready;
+    QuicConnection::Handlers dial_handlers;
+    dial_handlers.on_ready = [&] { ready.set_value(); };
+    const auto dialer = QuicEndpoint::Dial(
+      identity.cert(), identity.key(), "127.0.0.1", port, std::move(dial_handlers), std::string(kAlpn));
+    dialer->Start();
+    REQUIRE(ready.get_future().wait_for(kWait) == std::future_status::ready);
+    const auto stream = dialer->OpenBidirectional(0);
+    REQUIRE(stream);
+
+    const auto receives = [&](std::string_view expected) {
+        std::unique_lock lock(mu);
+        cv.wait_for(lock, kWait, [&] { return received.size() >= expected.size(); });
+        return std::exchange(received, {}) == expected;
+    };
+
+    SUBCASE("In-order sends keep the order in which they were made")
+    {
+        // Hold the packet thread while this thread sends first. The packet thread then sends second.
+        std::promise<void> held;
+        std::promise<void> first_sent;
+        dialer->Post([&] {
+            held.set_value();
+            first_sent.get_future().wait();
+            dialer->SendInOrder(stream->id, Bytes("second"));
+        });
+        held.get_future().wait();
+        dialer->SendInOrder(stream->id, Bytes("first "));
+        first_sent.set_value();
+        CHECK(receives("first second"));
+    }
+
+    SUBCASE("Queued work sends its data ahead of a later send")
+    {
+        // Forwarding queues its send as work. The end of the stream is queued behind it, directly.
+        std::promise<void> held;
+        std::promise<void> queued;
+        dialer->Post([&] {
+            held.set_value();
+            queued.get_future().wait();
+        });
+        held.get_future().wait();
+        dialer->Post([&] { dialer->Send(stream->id, Bytes("last "), false); });
+        dialer->Send(stream->id, Bytes("end"), true);
+        queued.set_value();
+        CHECK(receives("last end"));
+    }
+
+    dialer->SetHandlers({});
+    dialer->Close();
+    dialer->StopEndpoint();
+    {
+        std::lock_guard lock(mu);
+        if (accepted) {
+            accepted->SetHandlers({});
+        }
+    }
+    listener->Shutdown();
 }
 
 TEST_CASE("Data from a session the engine no longer holds is dropped")

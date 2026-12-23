@@ -11,23 +11,6 @@
 
 namespace moq::fabric {
     namespace {
-        bool SameAdvertisement(const NodeInfo& left, const NodeInfo& right)
-        {
-            if (left.metric != right.metric || left.type != right.type || left.contact != right.contact ||
-                left.longitude != right.longitude || left.latitude != right.latitude ||
-                left.path.size() != right.path.size()) {
-                return false;
-            }
-
-            for (std::size_t i = 0; i < left.path.size(); ++i) {
-                if (left.path[i].id != right.path[i].id || left.path[i].srtt_us != right.path[i].srtt_us ||
-                    left.path[i].metric != right.path[i].metric) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         /// Received path sum, plus the extra cost of egressing on a session whose metric is above the node metric.
         uint64_t SelectionCost(const NodeInfo& info, const std::shared_ptr<PeerSession>& session)
         {
@@ -55,6 +38,23 @@ namespace moq::fabric {
             return (announce_info.details.flags & 1) != 0 ? static_cast<uint8_t>(0x1) : static_cast<uint8_t>(0x2);
         }
     } // namespace
+
+    bool ForwardingBase::SameAdvertisement(const NodeInfo& left, const NodeInfo& right)
+    {
+        if (left.metric != right.metric || left.type != right.type || left.contact != right.contact ||
+            left.longitude != right.longitude || left.latitude != right.latitude ||
+            left.path.size() != right.path.size()) {
+            return false;
+        }
+
+        for (std::size_t i = 0; i < left.path.size(); ++i) {
+            if (left.path[i].id != right.path[i].id || left.path[i].srtt_us != right.path[i].srtt_us ||
+                left.path[i].metric != right.path[i].metric) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     ForwardingBase::NodeAddResult ForwardingBase::AddNode(std::shared_ptr<PeerSession> peer_session,
                                                           const NodeInfo& node_info)
@@ -88,9 +88,16 @@ namespace moq::fabric {
         return result;
     }
 
-    bool ForwardingBase::RemoveNode(PeerSessionId peer_session_id, NodeIdValueType node_id)
+    ForwardingBase::NodeRemoveResult ForwardingBase::RemoveNode(PeerSessionId peer_session_id, NodeIdValueType node_id)
     {
         std::lock_guard _(mutex_);
+
+        NodeRemoveResult result;
+        if (const auto best = nodes_best_.find(node_id); best != nodes_best_.end()) {
+            const auto item = nodes_.find({ node_id, peer_session_id });
+            const auto session = best->second.lock();
+            result.was_best = !session || (item != nodes_.end() && item->second.peer_session.lock() == session);
+        }
 
         auto ids_it = nodes_by_peer_session_.find(peer_session_id);
         if (ids_it != nodes_by_peer_session_.end()) {
@@ -105,20 +112,38 @@ namespace moq::fabric {
 
         if (nodes_best_.erase(node_id) > 0) {
             SelectBestNode(node_id);
-            // TODO(tievens): Update subscribes and announces based on best change
         }
 
-        bool still_reachable{ false };
-        for (const auto& entry : nodes_) {
-            if (entry.first.first == node_id) {
-                still_reachable = true;
-                break;
-            }
-        }
-        if (!still_reachable) {
+        const auto left = nodes_.lower_bound({ node_id, 0 });
+        result.still_reachable = left != nodes_.end() && left->first.first == node_id;
+        if (!result.still_reachable) {
             NoteSourceUnreachableUnlocked(node_id, std::chrono::steady_clock::now());
         }
-        return still_reachable;
+        return result;
+    }
+
+    std::optional<ForwardingBase::Route> ForwardingBase::BestRoute(NodeIdValueType node_id) const
+    {
+        std::lock_guard _(mutex_);
+
+        const auto best = nodes_best_.find(node_id);
+        const auto session = best != nodes_best_.end() ? best->second.lock() : nullptr;
+        if (!session) {
+            return std::nullopt;
+        }
+        // Compare pointers: the id of a session whose connection has closed is already 0.
+        for (auto it = nodes_.lower_bound({ node_id, 0 }); it != nodes_.end() && it->first.first == node_id; ++it) {
+            if (it->second.peer_session.lock() == session) {
+                return Route{ session, it->second.node_info };
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool ForwardingBase::ReachesNode(PeerSessionId peer_session_id, NodeIdValueType node_id) const
+    {
+        std::lock_guard _(mutex_);
+        return nodes_.contains({ node_id, peer_session_id });
     }
 
     ForwardingBase::SessionPurge ForwardingBase::PurgePeerSessionInfo(PeerSessionId peer_session_id)
@@ -129,13 +154,6 @@ namespace moq::fabric {
         auto ids_it = nodes_by_peer_session_.find(peer_session_id);
         if (ids_it != nodes_by_peer_session_.end()) {
             for (const auto& node_id : ids_it->second) {
-                NodeInfo withdrawn;
-                bool have_info{ false };
-                if (const auto node_it = nodes_.find({ node_id, peer_session_id }); node_it != nodes_.end()) {
-                    withdrawn = node_it->second.node_info;
-                    have_info = true;
-                }
-
                 nodes_.erase({ node_id, peer_session_id });
 
                 if (nodes_best_.erase(node_id) > 0) {
@@ -151,9 +169,6 @@ namespace moq::fabric {
                 }
                 if (!still_reachable) {
                     result.gone.push_back(node_id);
-                    if (have_info) {
-                        result.nodes.push_back(std::move(withdrawn));
-                    }
                     NoteSourceUnreachableUnlocked(node_id, std::chrono::steady_clock::now());
                 }
             }
@@ -843,6 +858,25 @@ namespace moq::fabric {
                 const uint8_t lost = static_cast<uint8_t>(had & static_cast<uint8_t>(~still));
                 box.detached = static_cast<uint8_t>(box.detached | lost);
             }
+        }
+    }
+
+    void ForwardingBase::DropAnnouncesFrom(NodeIdValueType source)
+    {
+        std::lock_guard _(mutex_);
+        for (auto it = announces_.begin(); it != announces_.end();) {
+            auto& by_source = it->second;
+            if (const auto entry = by_source.find(source); entry != by_source.end()) {
+                UnindexAnnouncePrefix(entry->second);
+                if (auto carriers = announce_carriers_.find(it->first); carriers != announce_carriers_.end()) {
+                    carriers->second.erase(source);
+                    if (carriers->second.empty()) {
+                        announce_carriers_.erase(carriers);
+                    }
+                }
+                by_source.erase(entry);
+            }
+            it = by_source.empty() ? announces_.erase(it) : std::next(it);
         }
     }
 
