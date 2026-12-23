@@ -49,10 +49,13 @@ namespace moq::fabric {
             std::lock_guard lock(connection_mutex_);
             connection = std::move(connection_);
         }
-        if (!connection) {
-            return;
+        if (connection) {
+            Release(std::move(connection));
         }
+    }
 
+    void PeerSession::Release(std::shared_ptr<QuicConnection> connection)
+    {
         connection->SetHandlers({});
         connection->Close();
         // A dial owns its packet loop. Stop it before this session, and the engine it calls, go away.
@@ -65,6 +68,12 @@ namespace moq::fabric {
                 connection->StopEndpoint();
             }
         }
+    }
+
+    bool PeerSession::OnLoopThread() const
+    {
+        const auto connection = Connection();
+        return connection && connection->OnLoopThread();
     }
 
     std::shared_ptr<QuicConnection> PeerSession::Connection() const
@@ -257,8 +266,7 @@ namespace moq::fabric {
             control_stream_ = nullptr;
         }
         if (previous) {
-            previous->SetHandlers({});
-            previous->Close();
+            Release(std::move(previous));
         }
         connection_closed_ = false;
         control_stream_open_.store(false);

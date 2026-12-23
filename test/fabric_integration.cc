@@ -49,6 +49,9 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -3239,4 +3242,74 @@ TEST_CASE("A delegate can restart a dialed peer from OnPeerUp")
     const auto track = MakeTrack("edge-a", "after-restart");
     listener.Publish(track, Bytes("after"));
     CHECK(dialer.WaitTrack(track, kWait));
+}
+
+namespace {
+
+    /// Threads in this process, or -1 where the platform does not report them.
+    int ProcessThreads()
+    {
+#if defined(__APPLE__)
+        thread_act_array_t threads = nullptr;
+        mach_msg_type_number_t count = 0;
+        if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+            return -1;
+        }
+        for (mach_msg_type_number_t i = 0; i < count; ++i) {
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_act_t));
+        return static_cast<int>(count);
+#else
+        std::error_code ec;
+        const std::filesystem::directory_iterator tasks("/proc/self/task", ec);
+        if (ec) {
+            return -1;
+        }
+        int count = 0;
+        for (const auto& entry : tasks) {
+            (void)entry;
+            ++count;
+        }
+        return count;
+#endif
+    }
+
+} // namespace
+
+TEST_CASE("A dialed peer that refuses every connection can be restarted while the check thread redials it")
+{
+    // The far side does not speak this ALPN, so each dial closes right away and the check thread
+    // redials the session while two application threads keep restarting it. Each reconnect has to
+    // replace and stop the previous dial, so every dial thread is gone once the relay is destroyed.
+    const TestIdentity identity;
+
+    const auto refuser_port = EphemeralPort();
+    auto refuser = QuicEndpoint::Listen(
+      identity.cert(), identity.key(), refuser_port, [](const std::shared_ptr<QuicConnection>&) {}, "moq-fabric-other");
+
+    // The first relay starts any threads that the runtime creates once per process.
+    {
+        Relay warmup("edge-warmup", NodeType::kEdge, { { "127.0.0.1", refuser_port } }, identity);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int threads_before = ProcessThreads();
+
+    {
+        Relay dialer("edge-dialer", NodeType::kEdge, { { "127.0.0.1", refuser_port } }, identity);
+        Repeat restarter([&](int) { (void)dialer.Restart("127.0.0.1", refuser_port); }, std::chrono::milliseconds(3));
+        Repeat second_restarter([&](int) { (void)dialer.Restart("127.0.0.1", refuser_port); },
+                                std::chrono::milliseconds(3));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+    }
+
+    if (threads_before >= 0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (ProcessThreads() > threads_before && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(ProcessThreads() <= threads_before);
+    }
+    refuser->Shutdown();
 }
