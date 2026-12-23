@@ -630,7 +630,7 @@ Callbacks report every scope. An application that serves one scope checks `scope
 | `OnPeerChannelData` | Bytes on a node channel that `source_node_id` opened toward this node. `channel_id` is a local id. `is_new_channel` is true on the first callback. See [Node channels](#node-channels). |
 | `OnPeerChannelClosed` | A node channel ended without this node closing it. `node_id` is the other end. On the receiver, `reset` is false when the sender finished the channel. On the sender, the remote side stopped the channel, the session was lost, or the TTL ran out, and `reset` is true. |
 | `OnPeerUp` | An outbound or accepted session finished its handshake. `session_id` identifies that QUIC connection. |
-| `OnPeerDown` | That session disconnected. Subscriptions learned only through it are withdrawn. |
+| `OnPeerDown` | That session disconnected. Subscriptions learned only through it are withdrawn. Called once per connection, after its `OnPeerUp` and with the same `session_id`. A connection that fails before its handshake can report `OnPeerDown` without `OnPeerUp`. |
 
 `OnPeerData` is delivered only for a scope and full-name hash this node has subscribed to.
 

@@ -296,7 +296,8 @@ namespace moq::fabric {
         /// An outbound or accepted peering session finished its handshake.
         virtual void OnPeerUp(std::uint64_t session_id) { (void)session_id; }
 
-        /// A peering session disconnected.
+        /// A peering session disconnected. Called once per connection, after its OnPeerUp and with the same
+        /// session_id. A connection that fails before its handshake can report OnPeerDown without OnPeerUp.
         virtual void OnPeerDown(std::uint64_t session_id) { (void)session_id; }
     };
 

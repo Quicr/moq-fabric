@@ -36,6 +36,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -414,6 +415,20 @@ namespace {
         {
             std::unique_lock lock(app_.mu);
             return app_.cv.wait_for(lock, timeout, [&] { return app_.stream_closed_snapshots > 0; });
+        }
+
+        /// OnPeerDown calls that reported session id 0.
+        int PeerDownsWithoutId()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.peers_down_without_id;
+        }
+
+        /// Session ids reported by OnPeerUp and not yet by OnPeerDown.
+        std::set<std::uint64_t> SessionsUp()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.sessions_up;
         }
 
         bool WaitPeersUp(int target, std::chrono::milliseconds timeout)
@@ -814,6 +829,8 @@ namespace {
             std::condition_variable cv;
             int peers_up{ 0 };
             int peers_down{ 0 };
+            int peers_down_without_id{ 0 };
+            std::set<std::uint64_t> sessions_up;
             std::function<void(bool)> on_subscribe_change;
             std::map<TrackId, std::vector<uint8_t>> published;
             std::map<TrackId, std::vector<uint8_t>> received;
@@ -891,8 +908,12 @@ namespace {
                 return false;
             }
 
-            void OnPeerUp(std::uint64_t) override
+            void OnPeerUp(std::uint64_t session_id) override
             {
+                {
+                    std::lock_guard lock(mu);
+                    sessions_up.insert(session_id);
+                }
                 std::function<PeerAdminResult(PeerManager&)> admin;
                 {
                     std::lock_guard lock(mu);
@@ -929,11 +950,15 @@ namespace {
                 cv.notify_all();
             }
 
-            void OnPeerDown(std::uint64_t) override
+            void OnPeerDown(std::uint64_t session_id) override
             {
                 {
                     std::lock_guard lock(mu);
                     ++peers_down;
+                    if (session_id == 0) {
+                        ++peers_down_without_id;
+                    }
+                    sessions_up.erase(session_id);
                 }
                 cv.notify_all();
             }
@@ -3388,4 +3413,60 @@ TEST_CASE("The application subscribes and announces while a dialed peer restarts
     hub.Publish(track, Bytes("after"));
     CHECK(b.WaitTrack(track, kWait));
     CHECK(c.WaitTrack(track, kWait));
+}
+
+TEST_CASE("OnPeerDown reports the id of each session that went down while both sides restart")
+{
+    // A delegate pairs OnPeerUp and OnPeerDown by session id. Restarting both ends at once closes
+    // the dialer's connection from the peer while the dialer replaces it.
+    const TestIdentity identity;
+
+    Relay listener("edge-listener", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-dialer", NodeType::kEdge, { { "127.0.0.1", listener.port() } }, identity);
+    REQUIRE(dialer.WaitConnectedTo("edge-listener", PeerOrigin::kDialed, kWait));
+    {
+        Repeat dial_side([&](int) { (void)dialer.Restart("127.0.0.1", listener.port()); },
+                         std::chrono::milliseconds(3));
+        Repeat listen_side([&](int) { (void)listener.Restart("127.0.0.1", 0); }, std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    CHECK(dialer.PeerDownsWithoutId() == 0);
+    CHECK(listener.PeerDownsWithoutId() == 0);
+
+    REQUIRE(dialer.WaitConnectedTo("edge-listener", PeerOrigin::kDialed, kWait));
+    REQUIRE(listener.WaitConnectedTo("edge-dialer", PeerOrigin::kAccepted, kWait));
+    const auto connected = [](Relay& relay) {
+        std::set<std::uint64_t> ids;
+        for (const auto& peer : relay.node().Peers()) {
+            if (peer.status == PeerLinkStatus::kConnected) {
+                ids.insert(peer.session_id);
+            }
+        }
+        return ids;
+    };
+    const auto settled = [&](Relay& relay) {
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (relay.SessionsUp() == connected(relay)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    const auto describe = [&](Relay& relay) {
+        std::ostringstream out;
+        out << "up:";
+        for (const auto id : relay.SessionsUp()) {
+            out << ' ' << id;
+        }
+        out << " connected:";
+        for (const auto id : connected(relay)) {
+            out << ' ' << id;
+        }
+        return out.str();
+    };
+    CHECK_MESSAGE(settled(dialer), "dialer delegate does not match its sessions, ", describe(dialer));
+    CHECK_MESSAGE(settled(listener), "listener delegate does not match its sessions, ", describe(listener));
 }
