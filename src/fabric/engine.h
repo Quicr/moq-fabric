@@ -127,7 +127,12 @@ namespace moq::fabric {
         PeerAdminResult RestartPeer(const std::string& host, std::uint16_t port);
         PeerAdminResult SetPeerMetric(const std::string& host, std::uint16_t port, std::uint64_t metric);
 
+        /// Stop a dial's packet loop from the check thread. For a disconnect that runs on that loop.
+        void StopLater(std::shared_ptr<QuicConnection> connection);
+
       private:
+        /// Stop the loops queued by StopLater.
+        void StopDeferred();
         void NewPeerConnection(const std::shared_ptr<QuicConnection>& connection);
         void PeerConnectionClosed(uint64_t session_id);
         void CheckThread(int interval_ms);
@@ -321,6 +326,10 @@ namespace moq::fabric {
         std::condition_variable channel_cv_;
         std::map<std::uint64_t, NodeChannel> channels_;
         std::map<std::pair<PeerSessionId, NodeIdValueType>, ChannelSnsUse> channel_sns_;
+
+        /// Dial loops to stop. Not guarded by mutex_: a map erase under mutex_ can run ~PeerSession, which disconnects.
+        std::mutex stop_later_mutex_;
+        std::vector<std::shared_ptr<QuicConnection>> stop_later_;
 
         std::shared_ptr<QuicEndpoint> server_endpoint_;
         std::thread check_thr_;

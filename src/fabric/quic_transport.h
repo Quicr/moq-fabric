@@ -99,6 +99,8 @@ namespace moq::fabric {
         void Close();
         // Join this connection's packet loop. Client dials own the loop; the server loop is shared.
         void StopEndpoint();
+        /// True on the packet thread of this connection's endpoint.
+        bool OnLoopThread() const;
         void Start();
 
       private:
@@ -158,6 +160,8 @@ namespace moq::fabric {
                                                     QuicConnection::Handlers handlers,
                                                     const std::string& alpn = kAlpn);
 
+        /// Stop the packet loop and free picoquic. Called on the loop's own thread, it returns at once and
+        /// another thread stops the loop, since a thread cannot join itself.
         void Shutdown();
         ~QuicEndpoint();
 
@@ -176,6 +180,9 @@ namespace moq::fabric {
                      AcceptFn on_accept,
                      const std::string& alpn);
 
+        /// Deleter for every endpoint. The last reference can drop on the endpoint's own packet thread,
+        /// and the destructor joins that thread.
+        static void Destroy(QuicEndpoint* endpoint);
         void StartThread();
         void Drain();
         bool Posted();

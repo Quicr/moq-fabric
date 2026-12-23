@@ -58,7 +58,12 @@ namespace moq::fabric {
         // A dial owns its packet loop. Stop it before this session, and the engine it calls, go away.
         // Accepted sessions share the server loop, which the engine stops after every session is closed.
         if (!is_inbound_) {
-            connection->StopEndpoint();
+            // A delegate called from this dial's own loop cannot join it. The engine stops it later.
+            if (connection->OnLoopThread()) {
+                manager_.StopLater(std::move(connection));
+            } else {
+                connection->StopEndpoint();
+            }
         }
     }
 
@@ -694,7 +699,10 @@ namespace moq::fabric {
             }
 
             if (controL_msg_buffer_.size() - kCommonHeadersSize >= data_len) {
-                auto msg_bytes = std::span{ cursor_it, cursor_it + data_len };
+                // A delegate called from here can retire this session, which clears the buffer.
+                std::vector<uint8_t> message(cursor_it, cursor_it + data_len);
+                controL_msg_buffer_.erase(controL_msg_buffer_.begin(), cursor_it + data_len);
+                auto msg_bytes = std::span{ message };
 
                 // Control Message
                 switch (static_cast<MsgType>(type)) {
@@ -717,6 +725,9 @@ namespace moq::fabric {
                         manager_.NodeReceived(GetSessionId(), connect.node_info, false);
                         if (became_connected) {
                             manager_.SessionChanged(GetSessionId(), status_, remote_node_info_);
+                        }
+                        if (!IsUsable()) {
+                            return;
                         }
 
                         SendConnectOk();
@@ -742,6 +753,9 @@ namespace moq::fabric {
                             manager_.NodeReceived(GetSessionId(), *connect_resp.node_info, false);
                             if (became_connected) {
                                 manager_.SessionChanged(GetSessionId(), status_, remote_node_info_);
+                            }
+                            if (!IsUsable()) {
+                                return;
                             }
                             manager_.ForwardingBaseSyncPeer(*this);
                         } else {
@@ -817,8 +831,6 @@ namespace moq::fabric {
                         SPDLOG_LOGGER_DEBUG(config_.logger, "Invalid message type {}", static_cast<int>(type));
                     }
                 }
-
-                controL_msg_buffer_.erase(controL_msg_buffer_.begin(), cursor_it + data_len);
             }
         }
     } catch (const std::exception& e) {
