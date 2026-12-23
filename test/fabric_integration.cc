@@ -2452,7 +2452,9 @@ TEST_CASE("A receiver closes a node channel from its first data callback")
 
     const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
     REQUIRE(opened.status == NodeChannelStatus::kOk);
-    CHECK(dialer.SendChannel(opened.channel_id, "hello") == NodeChannelStatus::kOk);
+    // The receiver can close on the header alone, and that close can arrive before this send.
+    const auto hello = dialer.SendChannel(opened.channel_id, "hello");
+    CHECK((hello == NodeChannelStatus::kOk || hello == NodeChannelStatus::kErrorNotFound));
 
     REQUIRE_MESSAGE(dialer.WaitChannelClosed(opened.channel_id, kWait).has_value(),
                     "the close from the first callback did not stop the sender");
@@ -2586,7 +2588,9 @@ TEST_CASE("Node channel data that misses its TTL resets the channel")
 
     // Far more than the stream flow-control window can carry in one millisecond.
     auto bulk = std::make_shared<const std::vector<uint8_t>>(8u << 20, 0x5a);
-    CHECK(dialer.node().SendToNodeChannel(opened.channel_id, bulk) == NodeChannelStatus::kOk);
+    // On a slow host the header alone can miss the TTL, which resets the channel before this send.
+    const auto sent = dialer.node().SendToNodeChannel(opened.channel_id, bulk);
+    CHECK((sent == NodeChannelStatus::kOk || sent == NodeChannelStatus::kErrorNotFound));
 
     const auto closed = dialer.WaitChannelClosed(opened.channel_id, kWait);
     REQUIRE_MESSAGE(closed.has_value(), "the sender did not reset the channel after its TTL");
