@@ -2452,7 +2452,9 @@ TEST_CASE("A receiver closes a node channel from its first data callback")
 
     const auto opened = dialer.OpenChannel(listener.node().LocalNodeId(), DataType::kAppData, 0, kWait);
     REQUIRE(opened.status == NodeChannelStatus::kOk);
-    CHECK(dialer.SendChannel(opened.channel_id, "hello") == NodeChannelStatus::kOk);
+    // The receiver can close on the header alone, and that close can arrive before this send.
+    const auto hello = dialer.SendChannel(opened.channel_id, "hello");
+    CHECK((hello == NodeChannelStatus::kOk || hello == NodeChannelStatus::kErrorNotFound));
 
     REQUIRE_MESSAGE(dialer.WaitChannelClosed(opened.channel_id, kWait).has_value(),
                     "the close from the first callback did not stop the sender");
@@ -2586,7 +2588,9 @@ TEST_CASE("Node channel data that misses its TTL resets the channel")
 
     // Far more than the stream flow-control window can carry in one millisecond.
     auto bulk = std::make_shared<const std::vector<uint8_t>>(8u << 20, 0x5a);
-    CHECK(dialer.node().SendToNodeChannel(opened.channel_id, bulk) == NodeChannelStatus::kOk);
+    // On a slow host the header alone can miss the TTL, which resets the channel before this send.
+    const auto sent = dialer.node().SendToNodeChannel(opened.channel_id, bulk);
+    CHECK((sent == NodeChannelStatus::kOk || sent == NodeChannelStatus::kErrorNotFound));
 
     const auto closed = dialer.WaitChannelClosed(opened.channel_id, kWait);
     REQUIRE_MESSAGE(closed.has_value(), "the sender did not reset the channel after its TTL");
@@ -3055,4 +3059,114 @@ TEST_CASE("Announces arrive from a peer whose first dial failed")
     const auto track = MakeTrack("edge-b", "after-redial");
     b.Publish(track, Bytes("after"));
     CHECK(hub.WaitTrack(track, kWait));
+}
+
+TEST_CASE("Sending on a connection while another thread stops its endpoint is safe")
+{
+    // Each round dials a port without a listener, so the endpoint and its packet thread exist
+    // but the handshake does not complete. Senders post work while the test thread stops the
+    // endpoint. Work posted after the loop exits must not hold the connection.
+    const TestIdentity identity;
+    const auto port = EphemeralPort();
+    const std::vector<uint8_t> payload = Bytes("race");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+    int rounds = 0;
+    int kept_alive = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::shared_ptr<QuicConnection> connection;
+        try {
+            connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, {});
+        } catch (const std::runtime_error&) {
+            // A dial can fail to bind its IPv6 socket after its IPv4 socket (#78).
+            continue;
+        }
+        REQUIRE(connection);
+        connection->Start();
+
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> stop{ false };
+        std::vector<std::thread> senders;
+        for (int i = 0; i < 3; ++i) {
+            senders.emplace_back([&] {
+                ++ready;
+                while (!stop) {
+                    connection->SendDatagram(payload);
+                    connection->Post([] {});
+                }
+            });
+        }
+        while (ready < 3) {
+            std::this_thread::yield();
+        }
+        connection->StopEndpoint();
+        stop = true;
+        for (auto& sender : senders) {
+            sender.join();
+        }
+
+        std::weak_ptr<QuicConnection> weak = connection;
+        connection.reset();
+        if (!weak.expired()) {
+            ++kept_alive;
+        }
+        ++rounds;
+    }
+    INFO("rounds: " << rounds);
+    CHECK(kept_alive == 0);
+}
+
+TEST_CASE("A close that times out does not keep the connection alive after its endpoint stops")
+{
+    // The packet thread blocks after it runs the close, so the flush wait in Close() times out.
+    // StopEndpoint runs on another thread meanwhile, so the packet loop exits before the
+    // close-flush hook runs again.
+    const TestIdentity identity;
+    auto connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", EphemeralPort(), {});
+    REQUIRE(connection);
+    connection->Start();
+
+    std::atomic<bool> release_first{ false };
+    std::atomic<bool> release_second{ false };
+    auto block_until = [](std::atomic<bool>& flag) {
+        return [&flag] {
+            while (!flag) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+    };
+
+    connection->Post(block_until(release_first));
+    std::thread closer([&] { connection->Close(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    connection->Post(block_until(release_second));
+    release_first = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    std::thread stopper([&] { connection->StopEndpoint(); });
+    closer.join();
+    release_second = true;
+    stopper.join();
+
+    std::weak_ptr<QuicConnection> weak = connection;
+    connection.reset();
+    CHECK(weak.expired());
+}
+
+TEST_CASE("A dialed endpoint publishes its network thread id to the dialing thread")
+{
+    // Dial runs its setup through QuicEndpoint::Run, which calls OnNetworkThread on this thread.
+    // Run under ThreadSanitizer to see a race.
+    const TestIdentity identity;
+    const auto port = EphemeralPort();
+    auto listener =
+      QuicEndpoint::Listen(identity.cert(), identity.key(), port, [](const std::shared_ptr<QuicConnection>&) {});
+
+    for (int i = 0; i < 3; ++i) {
+        auto connection = QuicEndpoint::Dial(identity.cert(), identity.key(), "127.0.0.1", port, {});
+        REQUIRE(connection != nullptr);
+        connection->Close();
+        connection->StopEndpoint();
+    }
+    listener->Shutdown();
 }
