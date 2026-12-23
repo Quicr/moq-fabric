@@ -3313,3 +3313,79 @@ TEST_CASE("A dialed peer that refuses every connection can be restarted while th
     }
     refuser->Shutdown();
 }
+
+TEST_CASE("Announces from one peer are processed while another dialed peer restarts")
+{
+    // edge-b <--dial-- hub --dial--> edge-c. Announces from b run AnnounceInfoReceived on hub's
+    // session thread for b while the application thread rekeys hub's session to c.
+    const TestIdentity identity;
+
+    Relay b("edge-b", NodeType::kEdge, {}, identity);
+    Relay c("edge-c", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, { { "127.0.0.1", b.port() }, { "127.0.0.1", c.port() } }, identity);
+    REQUIRE(hub.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    REQUIRE(hub.WaitConnectedTo("edge-c", PeerOrigin::kDialed, kWait));
+
+    const auto track = MakeTrack("edge-b", "flapping");
+    {
+        Repeat announcer(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  b.Publish(track, Bytes("flap"));
+              } else {
+                  b.node().Withdraw(track, Announcement::kTrack);
+              }
+          },
+          std::chrono::milliseconds(1));
+        Repeat restarter([&](int) { (void)hub.Restart("127.0.0.1", c.port()); }, std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    b.Publish(track, Bytes("flap"));
+    CHECK(hub.WaitTrack(track, kWait));
+}
+
+TEST_CASE("The application subscribes and announces while a dialed peer restarts")
+{
+    // hub --dial--> edge-b and hub --dial--> edge-c. Subscribe, Unsubscribe and Announce on hub walk
+    // its session maps while restarting c rekeys hub's dialed session to it.
+    const TestIdentity identity;
+
+    Relay b("edge-b", NodeType::kEdge, {}, identity);
+    Relay c("edge-c", NodeType::kEdge, {}, identity);
+    Relay hub("edge-hub", NodeType::kEdge, { { "127.0.0.1", b.port() }, { "127.0.0.1", c.port() } }, identity);
+    REQUIRE(hub.WaitConnectedTo("edge-b", PeerOrigin::kDialed, kWait));
+    REQUIRE(hub.WaitConnectedTo("edge-c", PeerOrigin::kDialed, kWait));
+
+    const auto wanted = MakeTrack("elsewhere", "churn");
+    const auto wanted_hash = PeerManager::HashTrack(wanted);
+    const auto published = MakeTrack("edge-hub", "churn");
+    {
+        Repeat subscriber(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  hub.Subscribe(wanted);
+              } else {
+                  hub.Unsubscribe(wanted_hash);
+              }
+          },
+          std::chrono::milliseconds(1));
+        Repeat announcer(
+          [&](int i) {
+              if (i % 2 == 0) {
+                  hub.Publish(published, Bytes("churn"));
+              } else {
+                  hub.node().Withdraw(published, Announcement::kTrack);
+              }
+          },
+          std::chrono::milliseconds(1));
+        Repeat restarter([&](int) { (void)hub.Restart("127.0.0.1", c.port()); }, std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+
+    REQUIRE(hub.WaitConnectedTo("edge-c", PeerOrigin::kDialed, kWait));
+    const auto track = MakeTrack("edge-hub", "after-churn");
+    hub.Publish(track, Bytes("after"));
+    CHECK(b.WaitTrack(track, kWait));
+    CHECK(c.WaitTrack(track, kWait));
+}

@@ -190,9 +190,15 @@ namespace moq::fabric {
 
         void PropagateNodeInfo(const NodeInfo& node_info, bool withdraw = false);
         void PropagateNodeInfo(PeerSessionId peer_session_id, const NodeInfo& node_info, bool withdraw = false);
+        /// Throws std::invalid_argument when neither map holds the id. Takes mutex_, like FindPeerSession.
         std::shared_ptr<PeerSession> GetPeerSession(PeerSessionId peer_session_id);
         /// Null when neither map holds the id. Takes mutex_. Call it without either engine lock held.
         std::shared_ptr<PeerSession> FindPeerSession(PeerSessionId peer_session_id);
+
+        using SessionList = std::vector<std::pair<PeerSessionId, std::shared_ptr<PeerSession>>>;
+        /// Copy of the dialed sessions, then the accepted ones. Takes mutex_. Call it without either
+        /// engine lock held.
+        SessionList Sessions();
 
         /**
          * @brief Point new streams for one subscriber node at the peer now selected as best
