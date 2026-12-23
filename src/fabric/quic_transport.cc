@@ -583,16 +583,24 @@ namespace moq::fabric {
         loop_params_.local_af = AF_UNSPEC;
 
         int loop_ret = 0;
-        thread_ = picoquic_start_network_thread(quic_, &loop_params_, &QuicEndpoint::LoopCallback, this, &loop_ret);
-        if (thread_ == nullptr) {
+        auto* thread =
+          picoquic_start_network_thread(quic_, &loop_params_, &QuicEndpoint::LoopCallback, this, &loop_ret);
+        if (thread == nullptr) {
             throw std::runtime_error("Failed to start the picoquic network thread");
         }
-
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!thread_->thread_is_ready && thread_->return_code == 0 && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        {
+            std::lock_guard lock(queue_mutex_);
+            thread_ = thread;
         }
-        if (!thread_->thread_is_ready || thread_->return_code != 0) {
+
+        // The ready callback publishes the loop's thread id. picoquic reports a failed bind only in
+        // return_code, which the loop writes as it exits.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        std::unique_lock lock(ready_mutex_);
+        while (!ready_ && thread->return_code == 0 && std::chrono::steady_clock::now() < deadline) {
+            ready_cv_.wait_for(lock, std::chrono::milliseconds(1));
+        }
+        if (!ready_ || thread->return_code != 0) {
             throw std::runtime_error("picoquic network thread failed to bind");
         }
     }
@@ -604,32 +612,56 @@ namespace moq::fabric {
 
     void QuicEndpoint::Shutdown()
     {
-        active_ = false;
-        if (thread_ != nullptr) {
-            picoquic_delete_network_thread(thread_);
-            thread_ = nullptr;
+        std::lock_guard shutdown(shutdown_mutex_);
+
+        picoquic_network_thread_ctx_t* thread = nullptr;
+        {
+            std::lock_guard lock(queue_mutex_);
+            active_ = false;
+            thread = std::exchange(thread_, nullptr);
+        }
+        if (thread != nullptr) {
+            picoquic_delete_network_thread(thread);
         }
         if (quic_ != nullptr) {
             picoquic_free(quic_);
             quic_ = nullptr;
         }
-        std::lock_guard lock(connections_mutex_);
-        for (auto& [id, connection] : connections_) {
+
+        // Work and hooks the loop did not run can hold a connection, and the connection holds this
+        // endpoint. Destroy them outside the lock: a destructor can reach this endpoint again.
+        std::vector<std::function<void()>> unrun;
+        std::vector<std::function<void()>> hooks;
+        std::vector<std::function<void()>> deferred_hooks;
+        {
+            std::lock_guard lock(queue_mutex_);
+            unrun.swap(queue_);
+            hooks.swap(after_send_);
+            deferred_hooks.swap(after_send_deferred_);
+        }
+
+        std::vector<std::pair<uint64_t, std::shared_ptr<QuicConnection>>> connections;
+        {
+            std::lock_guard lock(connections_mutex_);
+            connections.swap(connections_);
+        }
+        for (auto& [id, connection] : connections) {
             (void)id;
             if (connection) {
                 connection->cnx_ = nullptr;
                 connection->closing_ = true;
             }
         }
-        connections_.clear();
     }
 
     void QuicEndpoint::Post(std::function<void()> fn)
     {
-        {
-            std::lock_guard lock(queue_mutex_);
-            queue_.push_back(std::move(fn));
+        std::unique_lock lock(queue_mutex_);
+        if (!active_) {
+            lock.unlock();
+            return;
         }
+        queue_.push_back(std::move(fn));
         if (thread_ != nullptr) {
             picoquic_wake_up_network_thread(thread_);
         }
@@ -692,17 +724,44 @@ namespace moq::fabric {
             return;
         }
 
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool done = false;
-        Post([&] {
+        // fn can refer to the caller's stack. Once it starts, the caller waits for it to finish.
+        enum class State
+        {
+            kQueued,
+            kRunning,
+            kDone,
+            kCancelled,
+        };
+        struct Task
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            State state{ State::kQueued };
+        };
+        auto task = std::make_shared<Task>();
+        Post([task, &fn] {
+            {
+                std::lock_guard lock(task->mutex);
+                if (task->state == State::kCancelled) {
+                    return;
+                }
+                task->state = State::kRunning;
+            }
             fn();
-            std::lock_guard lock(mutex);
-            done = true;
-            cv.notify_one();
+            std::lock_guard lock(task->mutex);
+            task->state = State::kDone;
+            task->cv.notify_one();
         });
-        std::unique_lock lock(mutex);
-        cv.wait(lock, [&] { return done || !active_; });
+
+        // Shutdown does not signal this task, so check active_ between short waits.
+        std::unique_lock lock(task->mutex);
+        while (task->state != State::kDone) {
+            if (task->state == State::kQueued && !active_) {
+                task->state = State::kCancelled;
+                return;
+            }
+            task->cv.wait_for(lock, std::chrono::milliseconds(10));
+        }
     }
 
     void QuicEndpoint::Release(uint64_t id)
@@ -767,7 +826,12 @@ namespace moq::fabric {
             return 0;
         }
         if (cb_mode == picoquic_packet_loop_ready) {
-            endpoint->network_thread_id_ = std::this_thread::get_id();
+            endpoint->network_thread_id_.store(std::this_thread::get_id(), std::memory_order_release);
+            {
+                std::lock_guard lock(endpoint->ready_mutex_);
+                endpoint->ready_ = true;
+            }
+            endpoint->ready_cv_.notify_all();
             // Poll this queue before each wait. A posted send then runs even when the
             // Windows wait returns a socket event instead of the wake event.
             if (callback_arg != nullptr) {
