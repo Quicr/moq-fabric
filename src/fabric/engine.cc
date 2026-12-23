@@ -2164,6 +2164,7 @@ namespace moq::fabric {
         // An accept after the clear stays in the map until member teardown. Shutdown below stops
         // the server loop first, so its destructor does not wait on the packet thread.
         sessions.clear();
+        StopDeferred();
 
         if (server_endpoint_ != nullptr) {
             server_endpoint_->Shutdown();
@@ -2701,6 +2702,7 @@ namespace moq::fabric {
         auto start = std::chrono::system_clock::now();
 
         while (not stop_) {
+            StopDeferred();
             info_base_->ExpireSubscribeSequences(std::chrono::steady_clock::now());
             SaveSubscribeSequences();
             ExpireChannelSns(std::chrono::steady_clock::now());
@@ -3513,6 +3515,24 @@ namespace moq::fabric {
         if (erase) {
             // The check thread can dial again before the erase.
             session->Disconnect();
+        }
+    }
+
+    void Engine::StopLater(std::shared_ptr<QuicConnection> connection)
+    {
+        std::lock_guard lock(stop_later_mutex_);
+        stop_later_.push_back(std::move(connection));
+    }
+
+    void Engine::StopDeferred()
+    {
+        std::vector<std::shared_ptr<QuicConnection>> stopping;
+        {
+            std::lock_guard lock(stop_later_mutex_);
+            stopping.swap(stop_later_);
+        }
+        for (const auto& connection : stopping) {
+            connection->StopEndpoint();
         }
     }
 

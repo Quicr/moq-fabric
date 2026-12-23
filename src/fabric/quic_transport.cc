@@ -419,6 +419,11 @@ namespace moq::fabric {
         endpoint_->Shutdown();
     }
 
+    bool QuicConnection::OnLoopThread() const
+    {
+        return endpoint_ && endpoint_->OnNetworkThread();
+    }
+
     int QuicConnection::Callback(picoquic_cnx_t*,
                                  uint64_t stream_id,
                                  uint8_t* bytes,
@@ -570,10 +575,19 @@ namespace moq::fabric {
                                                        AcceptFn on_accept,
                                                        const std::string& alpn)
     {
-        auto endpoint =
-          std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept), alpn));
+        auto endpoint = std::shared_ptr<QuicEndpoint>(
+          new QuicEndpoint(cert_file, key_file, port, true, std::move(on_accept), alpn), &QuicEndpoint::Destroy);
         endpoint->StartThread();
         return endpoint;
+    }
+
+    void QuicEndpoint::Destroy(QuicEndpoint* endpoint)
+    {
+        if (endpoint->OnNetworkThread()) {
+            std::thread([endpoint] { delete endpoint; }).detach();
+            return;
+        }
+        delete endpoint;
     }
 
     void QuicEndpoint::StartThread()
@@ -612,6 +626,13 @@ namespace moq::fabric {
 
     void QuicEndpoint::Shutdown()
     {
+        if (OnNetworkThread()) {
+            if (auto self = weak_from_this().lock()) {
+                std::thread([self] { self->Shutdown(); }).detach();
+            }
+            return;
+        }
+
         std::lock_guard shutdown(shutdown_mutex_);
 
         picoquic_network_thread_ctx_t* thread = nullptr;
@@ -866,7 +887,8 @@ namespace moq::fabric {
                                                        QuicConnection::Handlers handlers,
                                                        const std::string& alpn)
     {
-        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}, alpn));
+        auto endpoint = std::shared_ptr<QuicEndpoint>(new QuicEndpoint(cert_file, key_file, 0, false, {}, alpn),
+                                                      &QuicEndpoint::Destroy);
         endpoint->StartThread();
 
         sockaddr_storage address{};

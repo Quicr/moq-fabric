@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -385,6 +386,20 @@ namespace {
 
         /// Calls Peers() from inside OnPeerUp and OnPeerStreamClosed.
         void SnapshotFromCallback() { app_.snapshot_on_up = true; }
+
+        /// Makes an admin call from inside the next OnPeerUp.
+        void AdminFromNextPeerUp(std::function<PeerAdminResult(PeerManager&)> call)
+        {
+            std::lock_guard lock(app_.mu);
+            app_.admin_on_up = std::move(call);
+        }
+
+        /// Result of the admin call made from OnPeerUp.
+        std::optional<PeerAdminResult> AdminFromCallback()
+        {
+            std::lock_guard lock(app_.mu);
+            return app_.admin_on_up_result;
+        }
 
         int CallbackSnapshots()
         {
@@ -808,6 +823,8 @@ namespace {
             std::atomic<bool> snapshot_on_up{ false };
             int callback_snapshots{ 0 };
             int stream_closed_snapshots{ 0 };
+            std::function<PeerAdminResult(PeerManager&)> admin_on_up;
+            std::optional<PeerAdminResult> admin_on_up_result;
             std::map<std::uint64_t, InboundChannel> channels;
             std::map<std::uint64_t, ChannelClose> channel_closes;
             std::function<void(std::uint64_t, const std::string&)> on_channel_data;
@@ -873,6 +890,16 @@ namespace {
 
             void OnPeerUp(std::uint64_t) override
             {
+                std::function<PeerAdminResult(PeerManager&)> admin;
+                {
+                    std::lock_guard lock(mu);
+                    admin.swap(admin_on_up);
+                }
+                if (admin && peers != nullptr) {
+                    auto result = admin(*peers);
+                    std::lock_guard lock(mu);
+                    admin_on_up_result = std::move(result);
+                }
                 if (snapshot_on_up && peers != nullptr) {
                     const auto snapshot = peers->Peers();
                     std::lock_guard lock(mu);
@@ -3169,4 +3196,47 @@ TEST_CASE("A dialed endpoint publishes its network thread id to the dialing thre
         connection->StopEndpoint();
     }
     listener->Shutdown();
+}
+
+TEST_CASE("A delegate can remove a dialed peer from OnPeerUp")
+{
+    // OnPeerUp for a dialed peer runs on that dial's own packet thread.
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+    const auto port = listener.port();
+    dialer.AdminFromNextPeerUp([port](PeerManager& peers) { return peers.RemovePeer("127.0.0.1", port); });
+
+    const auto down = listener.PeersDown();
+    const auto added = dialer.Add("127.0.0.1", port);
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(dialer.WaitPeersUp(1, kWait), "OnPeerUp did not return from RemovePeer");
+
+    const auto removed = dialer.AdminFromCallback();
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->ok, removed->message);
+    CHECK(dialer.node().Peers().empty());
+    CHECK_MESSAGE(listener.WaitPeersDown(down + 1, kWait), "the listener did not see the removed peer close");
+}
+
+TEST_CASE("A delegate can restart a dialed peer from OnPeerUp")
+{
+    const TestIdentity identity;
+    Relay listener("edge-a", NodeType::kEdge, {}, identity);
+    Relay dialer("edge-b", NodeType::kEdge, {}, identity);
+    const auto port = listener.port();
+    dialer.AdminFromNextPeerUp([port](PeerManager& peers) { return peers.RestartPeer("127.0.0.1", port); });
+
+    const auto added = dialer.Add("127.0.0.1", port);
+    REQUIRE_MESSAGE(added.ok, added.message);
+    REQUIRE_MESSAGE(dialer.WaitPeersUp(1, kWait), "OnPeerUp did not return from RestartPeer");
+
+    const auto restarted = dialer.AdminFromCallback();
+    REQUIRE(restarted.has_value());
+    CHECK_MESSAGE(restarted->ok, restarted->message);
+    CHECK_MESSAGE(dialer.WaitPeersUp(2, kWait), "the restarted peer did not come back up");
+
+    const auto track = MakeTrack("edge-a", "after-restart");
+    listener.Publish(track, Bytes("after"));
+    CHECK(dialer.WaitTrack(track, kWait));
 }
